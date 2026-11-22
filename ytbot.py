@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""
+ytbot: automated funny-Shorts factory with an engagement feedback loop.
+
+Commands:
+  python ytbot.py auth                 # one-time YouTube login
+  python ytbot.py make --idea idea.json   # use your own script (no API credits needed)
+  python ytbot.py make                 # write idea + render video (no upload) -> output/<id>/video.mp4
+  python ytbot.py run [--public]       # make + upload (private unless --public)
+  python ytbot.py stats                # refresh views/likes/comments and show ranking
+  python ytbot.py loop --per-day 3 [--public]   # do everything forever
+
+Environment variables:
+  LLM_PROVIDER        gemini (default, free) | groq (free) | claude
+  GEMINI_API_KEY      key from aistudio.google.com (free)   [for gemini]
+  GROQ_API_KEY        key from console.groq.com (free)      [for groq]
+  ANTHROPIC_API_KEY   only if LLM_PROVIDER=claude
+  YT_LANGUAGE         en or hi    (default en)
+  YT_NICHE            your content idea / character (see default below)
+  PEXELS_API_KEY      (optional)  free stock footage backgrounds; otherwise colored backgrounds
+  CLAUDE_MODEL        (optional)  default claude-sonnet-5-5
+  TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (optional) post each new link to YOUR OWN Telegram channel
+"""
+import argparse
+import asyncio
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+BASE = Path(__file__).parent
+OUT = BASE / "output"
+OUT.mkdir(exist_ok=True)
+DB_FILE = BASE / "videos.json"
+CLIENT_SECRET = BASE / "client_secret.json"
+TOKEN_FILE = BASE / "token.json"
+
+LANGUAGE = os.getenv("YT_LANGUAGE", "en")
+VOICES = {"en": "en-US-GuyNeural", "hi": "hi-IN-MadhurNeural"}
+FONTS = {"en": "DejaVu Sans", "hi": "Noto Sans Devanagari"}
+MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+NICHE = os.getenv(
+    "YT_NICHE",
+    "Relatable everyday-life comedy: a deadpan narrator roasting small daily problems "
+    "(phones, exams, office, family, food, internet). Consistent voice, punchy, surprising punchline.",
+)
+
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/yt-analytics.readonly",
+]
+
+
+# ---------------------------------------------------------------- database
+def load_db():
+    return json.loads(DB_FILE.read_text("utf-8")) if DB_FILE.exists() else []
+
+
+def save_db(db):
+    DB_FILE.write_text(json.dumps(db, ensure_ascii=False, indent=2), "utf-8")
+
+
+# ---------------------------------------------------------------- YouTube auth
+def youtube():
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from googleapiclient.discovery import build
+
+    creds = None
+    if TOKEN_FILE.exists():
+        creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET), SCOPES)
+            # WSL: no browser inside Linux, so copy the printed link into your Windows browser
+            creds = flow.run_local_server(port=8080, open_browser=False)
+        TOKEN_FILE.write_text(creds.to_json())
+    return build("youtube", "v3", credentials=creds)
+
+
+# ---------------------------------------------------------------- LLM (free options)
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini")  # gemini | groq | claude
+
+
+def _ok(r):
+    if not r.ok:
+        raise RuntimeError(f"LLM error {r.status_code}: {r.text[:600]}")
+    return r
+
+
+def groq_model():
+    m = os.getenv("GROQ_MODEL")
+    if m:
+        return m
+    r = _ok(requests.get("https://api.groq.com/openai/v1/models",
+                         headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"}, timeout=30))
+    bad = ("whisper", "tts", "guard", "orpheus", "embed", "compound", "safeguard")
+    ids = [x["id"] for x in r.json()["data"] if x.get("active", True)
+           and not any(b in x["id"] for b in bad)]
+    for pref in ("llama-4", "gpt-oss", "qwen", "llama"):
+        for i in ids:
+            if pref in i:
+                print("Using Groq model:", i)
+                return i
+    return ids[0]
+
+
+def gemini_model(force_discover=False):
+    m = os.getenv("GEMINI_MODEL")
+    if m:
+        return m
+    if not force_discover:
+        return "gemini-2.5-flash"
+    r = _ok(requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         params={"key": os.environ["GEMINI_API_KEY"], "pageSize": 100}, timeout=30))
+    names = [x["name"].split("/")[-1] for x in r.json().get("models", [])
+             if "generateContent" in x.get("supportedGenerationMethods", [])]
+    for pref in ("flash-lite", "flash"):
+        for n in names:
+            if pref in n and "image" not in n and "tts" not in n and "live" not in n:
+                print("Using Gemini model:", n)
+                return n
+    return names[0]
+
+
+def call_llm(prompt):
+    if LLM_PROVIDER == "gemini":
+        def go(model):
+            return requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": os.environ["GEMINI_API_KEY"]},
+                json={"contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {"responseMimeType": "application/json", "temperature": 1.0}},
+                timeout=90)
+        r = go(gemini_model())
+        if r.status_code == 404:  # model name outdated -> find a current one
+            r = go(gemini_model(force_discover=True))
+        return _ok(r).json()["candidates"][0]["content"]["parts"][0]["text"]
+    if LLM_PROVIDER == "groq":
+        model = groq_model()
+        payload = {"model": model, "temperature": 1.0, "max_completion_tokens": 4000,
+                   "messages": [{"role": "user", "content": prompt}]}
+        if "gpt-oss" in model:
+            payload["reasoning_effort"] = "low"  # reasoning models can burn all tokens thinking
+        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                          headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"},
+                          json=payload, timeout=90)
+        return _ok(r).json()["choices"][0]["message"]["content"] or ""
+    import anthropic  # claude
+
+    msg = anthropic.Anthropic().messages.create(
+        model=MODEL, max_tokens=1200, messages=[{"role": "user", "content": prompt}])
+    return "".join(b.text for b in msg.content if b.type == "text")
+
+
+# ---------------------------------------------------------------- 1. idea (uses feedback)
+EMOTION_NAMES = ["neutral", "happy", "smug", "angry", "shocked", "sad", "panic"]
+SCHEMA = ('{"title": "max 60 chars, curiosity or funny", "description": "1-2 lines + a question that makes people comment", '
+          '"tags": ["5-8 tags"], "style": "short label of the format, e.g. pov-skit, relatable-rant, fake-facts, tiny-story", '
+          '"keywords": "2-3 English words to search a vertical stock video background", '
+          '"lines": ["line 1 (hook)", "..."], '
+          '"emotions": ["one per line, from: neutral, happy, smug, angry, shocked, sad, panic"], '
+          '"emojis": ["one emoji per line that illustrates the joke beat, or empty string"]}')
+
+
+def _parse(text):
+    return json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+
+
+def clean_idea(x):
+    lines = [str(l).strip() for l in x["lines"] if str(l).strip()]
+    n = len(lines)
+    assert n >= 4 and x.get("title"), "script too short"
+    emo = (list(x.get("emotions") or []) + ["neutral"] * n)[:n]
+    emo = [e if e in EMOTION_NAMES else "neutral" for e in emo]
+    emj = (list(x.get("emojis") or []) + [""] * n)[:n]
+    x.update(lines=lines, emotions=emo, emojis=[str(e).strip()[:8] for e in emj])
+    x.setdefault("description", "")
+    x.setdefault("tags", [])
+    return x
+
+
+def generate_idea(db):
+    scored = [v for v in db if v.get("score") is not None and v.get("age_h", 0) >= 24]
+    scored.sort(key=lambda v: v["score"], reverse=True)
+
+    def fmt(vs):
+        return "\n".join(
+            f"- [{v.get('style')}] {v['title']} (views {v['views']}, likes {v['likes']}, comments {v['comments']})"
+            for v in vs
+        )
+
+    feedback = "No performance data yet. Try a variety of styles."
+    if len(scored) >= 2:
+        feedback = (
+            f"BEST performing videos:\n{fmt(scored[:3])}\n\nWORST performing videos:\n{fmt(scored[-3:])}\n\n"
+            "Make more of what the best ones do (topic, hook, style, pacing). Avoid patterns of the worst. "
+            "Still make NEW jokes; never repeat an old one."
+        )
+    recent = "\n".join(f"- {v['title']}" for v in db[-25:]) or "none"
+    lang = "Hindi (Devanagari script)" if LANGUAGE == "hi" else "English"
+
+    prompt = f"""You write scripts for YouTube Shorts comedy.
+Channel concept: {NICHE}
+Language of narration: {lang}
+
+{feedback}
+
+Recent titles (do not repeat):
+{recent}
+
+Write 3 DIFFERENT candidate scripts. Rules for each:
+- Line 1 is a HOOK that stops the scroll in 2 seconds (a bold claim, a weird situation, or a question).
+- 6 to 9 lines, 70-100 words total (under 45 seconds spoken). The LAST line is the punchline with a surprising twist.
+- Voice: a real stand-up comedian with a cartoon character called Bobo: specific small details, exaggeration, rule of three, an unexpected twist. NOT generic, NOT motivational, no cliches like "we've all been there".
+- Short spoken sentences (max 12 words each), easy to say out loud.
+- emotions: how Bobo's face should look on each line (the punchline is usually smug or shocked).
+- No hate, no real people, no copyrighted characters.
+
+Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
+
+    cands, last = [], None
+    for attempt in range(3):
+        try:
+            for x in _parse(call_llm(prompt))["ideas"]:
+                try:
+                    cands.append(clean_idea(x))
+                except Exception:
+                    pass
+            if cands:
+                break
+        except Exception as e:
+            last = e
+            print(f"Idea attempt {attempt + 1} failed ({e}); retrying...")
+            time.sleep(2)
+    if not cands:
+        raise RuntimeError(f"Could not get a valid idea: {last}")
+    if len(cands) == 1:
+        return cands[0]
+
+    # comedy editor: pick the funniest and sharpen it
+    judge = f"""You are a ruthless comedy editor for YouTube Shorts. Here are {len(cands)} candidate scripts:
+{json.dumps(cands, ensure_ascii=False)}
+
+Score each 1-10 for: hook strength in the first 2 seconds, originality, punchline surprise, ease of saying aloud.
+Pick the best one, then REWRITE it to be funnier: sharper hook, tighter lines (max 12 words each), a stronger twist.
+Keep the same JSON fields and the same number of emotions/emojis as lines.
+Return ONLY JSON: {{"scores": [numbers], "best": index_starting_at_0, "improved": {SCHEMA}}}"""
+    try:
+        j = _parse(call_llm(judge))
+        best = cands[int(j["best"])]
+        print("Comedy editor scores:", j.get("scores"))
+        try:
+            best = clean_idea(j["improved"])
+        except Exception:
+            pass
+        return best
+    except Exception as e:
+        print("Judge step skipped:", e)
+        return cands[0]
+
+
+# ---------------------------------------------------------------- 2. voice + video
+def sh(cmd, cwd=None):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed:\n{r.stderr[-1500:]}")
+    return r.stdout
+
+
+def probe(path):
+    out = sh(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+              "-of", "default=nw=1:nk=1", str(path)])
+    return float(out.strip())
+
+
+VOICE_STYLE = {  # (rate, pitch) per emotion = a bit of acting
+    "neutral": ("+8%", "+0Hz"), "happy": ("+12%", "+4Hz"), "smug": ("+2%", "-3Hz"),
+    "angry": ("+16%", "+3Hz"), "shocked": ("+10%", "+8Hz"), "sad": ("-6%", "-6Hz"),
+    "panic": ("+22%", "+6Hz"),
+}
+
+
+async def tts(text, voice, path, emotion="neutral"):
+    import edge_tts
+
+    rate, pitch = VOICE_STYLE.get(emotion, VOICE_STYLE["neutral"])
+    try:
+        await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(path))
+    except Exception:  # some voices reject pitch; fall back to plain
+        await edge_tts.Communicate(text, voice, rate="+8%").save(str(path))
+
+
+def polish_audio(src, dst, pad):
+    """Trim leading/trailing silence, then add exact comedic breathing room."""
+    trim = "silenceremove=start_periods=1:start_threshold=-45dB"
+    sh(["ffmpeg", "-y", "-i", str(src), "-af",
+        f"{trim},areverse,{trim},areverse,apad=pad_dur={pad}",
+        "-ar", "44100", "-ac", "1", str(dst)])
+
+
+def fetch_background(keywords, path):
+    key = os.getenv("PEXELS_API_KEY")
+    if not key:
+        return False
+    try:
+        r = requests.get(
+            "https://api.pexels.com/videos/search",
+            headers={"Authorization": key},
+            params={"query": keywords, "orientation": "portrait", "per_page": 15},
+            timeout=30,
+        )
+        vids = r.json().get("videos", [])
+        random.shuffle(vids)
+        for v in vids:
+            files = [f for f in v["video_files"]
+                     if f.get("file_type") == "video/mp4" and f.get("height", 0) >= 1280]
+            if not files:
+                continue
+            f = min(files, key=lambda x: x["height"])
+            with requests.get(f["link"], stream=True, timeout=60) as resp:
+                with open(path, "wb") as out:
+                    for chunk in resp.iter_content(1 << 16):
+                        out.write(chunk)
+            return True
+    except Exception as e:
+        print("Pexels failed, using color background:", e)
+    return False
+
+
+def ass_time(t):
+    return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
+
+
+def make_video(idea):
+    vid = datetime.now().strftime("%Y%m%d_%H%M%S")
+    d = OUT / vid
+    d.mkdir(parents=True)
+    voice = VOICES[LANGUAGE]
+
+    parts, durs = [], []
+    n = len(idea["lines"])
+    emos = idea.get("emotions") or ["neutral"] * n
+    for i, line in enumerate(idea["lines"]):
+        raw = d / f"l{i}.mp3"
+        asyncio.run(tts(line, voice, raw, emos[i] if i < len(emos) else "neutral"))
+        p = d / f"l{i}.wav"
+        pad = 0.45 if i == n - 2 else (0.0 if i == n - 1 else 0.12)  # dramatic beat before the punchline
+        polish_audio(raw, p, pad)
+        parts.append(p)
+        durs.append(probe(p))
+    (d / "list.txt").write_text("".join(f"file '{p.name}'\n" for p in parts))
+    sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
+        "-c:a", "aac", "-b:a", "192k", "narration.m4a"], cwd=d)
+    total = sum(durs) + 1.0  # 1s tail for the rimshot / reaction
+    if total > 59:
+        print(f"Warning: video is {total:.0f}s (over 60s)")
+
+    # background footage (optional) + animated character + pop captions
+    have_bg = fetch_background(idea.get("keywords", "funny"), d / "bg.mp4")
+    import animator
+
+    print("Rendering animation (about 1-2 minutes)...")
+    animator.render(d, idea, durs, total, LANGUAGE, FONTS[LANGUAGE], have_bg)
+    print("Video ready:", d / "video.mp4")
+    return d / "video.mp4"
+
+
+# ---------------------------------------------------------------- 3. upload + share
+def upload(path, idea, privacy):
+    from googleapiclient.http import MediaFileUpload
+
+    yt = youtube()
+    title = idea["title"][:90]
+    if "#shorts" not in title.lower():
+        title += " #Shorts"
+    desc = "#Shorts\n" + idea.get("description", "") + "\n\n#funny #comedy"
+    body = {
+        "snippet": {"title": title, "description": desc,
+                    "tags": list(dict.fromkeys(["shorts", *idea.get("tags", [])])), "categoryId": "23"},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
+    }
+    media = MediaFileUpload(str(path), chunksize=-1, resumable=True, mimetype="video/mp4")
+    req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
+    resp = None
+    while resp is None:
+        _, resp = req.next_chunk()
+    vid = resp["id"]
+    url = f"https://youtube.com/shorts/{vid}"
+
+    db = load_db()
+    db.append({"id": vid, "title": idea["title"], "style": idea.get("style"),
+               "keywords": idea.get("keywords"), "url": url, "privacy": privacy,
+               "uploaded_at": datetime.now(timezone.utc).isoformat(),
+               "views": 0, "likes": 0, "comments": 0, "score": None, "age_h": 0})
+    save_db(db)
+    print("Uploaded:", url, f"({privacy})")
+    share_telegram(idea["title"], url, privacy)
+    return url
+
+
+def share_telegram(title, url, privacy):
+    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if not (token and chat) or privacy != "public":
+        return
+    try:
+        requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                      data={"chat_id": chat, "text": f"{title}\n{url}"}, timeout=20)
+    except Exception as e:
+        print("Telegram failed:", e)
+
+
+# ---------------------------------------------------------------- 4. engagement feedback
+def refresh_stats(show=True):
+    db = load_db()
+    ids = [v["id"] for v in db]
+    if not ids:
+        print("No videos yet.")
+        return
+    yt = youtube()
+    now = datetime.now(timezone.utc)
+    by_id = {v["id"]: v for v in db}
+    for i in range(0, len(ids), 50):
+        res = yt.videos().list(part="statistics,snippet", id=",".join(ids[i:i + 50])).execute()
+        for it in res.get("items", []):
+            v, st = by_id[it["id"]], it["statistics"]
+            v["views"] = int(st.get("viewCount", 0))
+            v["likes"] = int(st.get("likeCount", 0))
+            v["comments"] = int(st.get("commentCount", 0))
+            v["score"] = v["views"] + 25 * v["likes"] + 50 * v["comments"]
+            pub = datetime.fromisoformat(it["snippet"]["publishedAt"].replace("Z", "+00:00"))
+            v["age_h"] = (now - pub).total_seconds() / 3600
+    save_db(db)
+    if show:
+        print(f"{'score':>8} {'views':>7} {'likes':>6} {'cmts':>5}  style / title")
+        for v in sorted(db, key=lambda x: x.get("score") or 0, reverse=True):
+            print(f"{v['score'] or 0:>8} {v['views']:>7} {v['likes']:>6} {v['comments']:>5}  "
+                  f"[{v.get('style')}] {v['title']}")
+
+
+# ---------------------------------------------------------------- commands
+def cmd_make(idea_file=None):
+    if idea_file:
+        idea = clean_idea(json.loads(Path(idea_file).read_text("utf-8")))
+    else:
+        idea = generate_idea(load_db())
+    print("Title:", idea["title"])
+    print("\n".join("  - " + l for l in idea["lines"]))
+    return idea, make_video(idea)
+
+
+def cmd_run(public, idea_file=None):
+    idea, path = cmd_make(idea_file)
+    upload(path, idea, "public" if public else "private")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("command", choices=["auth", "make", "run", "stats", "loop"])
+    ap.add_argument("--public", action="store_true")
+    ap.add_argument("--per-day", type=int, default=3)
+    ap.add_argument("--idea", help="path to an idea.json (skips the AI, no credits needed)")
+    a = ap.parse_args()
+
+    if a.command == "auth":
+        youtube()
+        print("Logged in. token.json saved.")
+    elif a.command == "make":
+        cmd_make(a.idea)
+    elif a.command == "run":
+        cmd_run(a.public, a.idea)
+    elif a.command == "stats":
+        refresh_stats()
+    elif a.command == "loop":
+        gap = 86400 / max(1, min(a.per_day, 6))  # default API quota allows ~6 uploads/day
+        while True:
+            try:
+                refresh_stats(show=False)
+                cmd_run(a.public)
+            except Exception as e:
+                print("Cycle error:", e, file=sys.stderr)
+            print(f"Sleeping {gap / 3600:.1f}h ...")
+            time.sleep(gap)
+
+
+if __name__ == "__main__":
+    main()

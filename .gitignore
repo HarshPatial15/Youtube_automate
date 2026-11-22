@@ -1,0 +1,22 @@
+# Virtual environments & caches
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Generated media & logs
+output/
+*.mp4
+*.mp3
+*.wav
+*.m4a
+*.ass
+*.log
+
+# Secrets, tokens & local config
+.env
+*.json
+!package.json
+client_secret*.json
+token*.pickle
+token*.json

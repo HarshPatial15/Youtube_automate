@@ -1,0 +1,419 @@
+"""
+animator.py v2: makes the video feel like a real cartoon channel.
+
+Visuals
+- Bobo, a talking cartoon character: mouth follows the voice, blinks, looks around,
+  7 emotions (neutral/happy/smug/angry/shocked/sad/panic), pop on every new line,
+  grand entrance, screen-shake + arms up on the punchline, random outfit each video.
+- Emoji stickers that pop in beside Bobo for each joke beat.
+- Word-by-word pop captions, spoken word highlighted.
+- Hard cuts: background colour changes + white flash on every line.
+- Thin progress bar at the top (keeps people watching to the end).
+Audio
+- Original generated beat (sfx.py) ducked under the voice, whooshes on cuts,
+  pops on stickers and a rimshot/boing/ding after the punchline.
+  Put your own tracks in a folder called  music/  and they are used instead.
+"""
+import array
+import math
+import os
+import random
+import subprocess
+import wave
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+import sfx
+
+FPS = 30
+CH = 700  # character canvas size
+SS = 2  # supersampling
+INK = (35, 25, 40)
+
+PALETTES = [
+    ((255, 196, 61), (214, 150, 20), (230, 70, 70)),
+    ((120, 200, 255), (60, 140, 210), (255, 200, 60)),
+    ((255, 140, 170), (210, 90, 125), (90, 90, 220)),
+    ((150, 230, 150), (90, 180, 90), (240, 110, 60)),
+    ((190, 160, 255), (140, 105, 220), (255, 215, 80)),
+    ((255, 160, 90), (215, 115, 45), (60, 120, 220)),
+]
+GRADIENTS = [
+    ("0x1b1b3a", "0x693668", "0xa74482"),
+    ("0x0f2027", "0x203a43", "0x2c5364"),
+    ("0x42275a", "0x734b6d", "0x1d2b64"),
+    ("0x232526", "0x414345", "0x0f9b8e"),
+    ("0x30104d", "0x7b2d8e", "0xe94057"),
+]
+EMOTIONS = {
+    "neutral": dict(raise_=0, tilt=0, idle="flat", pupil=1.0, extra=None, asym=0),
+    "happy": dict(raise_=8, tilt=0, idle="smile", pupil=1.1, extra=None, asym=0),
+    "smug": dict(raise_=0, tilt=0, idle="smirk", pupil=0.9, extra=None, asym=22),
+    "angry": dict(raise_=-6, tilt=16, idle="frown", pupil=0.8, extra="vein", asym=0),
+    "shocked": dict(raise_=30, tilt=0, idle="o", pupil=0.55, extra="sweat", asym=0),
+    "sad": dict(raise_=4, tilt=-14, idle="frown", pupil=1.15, extra="tear", asym=0),
+    "panic": dict(raise_=24, tilt=-8, idle="wobble", pupil=0.6, extra="sweat", asym=0),
+}
+EMOJI_FONTS = [
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+]
+
+
+# ------------------------------------------------------------------ helpers
+def ease_out_back(x):
+    x = max(0.0, min(1.0, x))
+    return 1 + 2.70158 * (x - 1) ** 3 + 1.70158 * (x - 1) ** 2
+
+
+def emoji_image(e, size=210):
+    """Emoji as a white-outlined sticker. Returns None if no emoji font is installed."""
+    font = None
+    for p in EMOJI_FONTS:
+        if os.path.exists(p):
+            try:
+                font = ImageFont.truetype(p, 109)
+                break
+            except Exception:
+                pass
+    if not font or not e:
+        return None
+    try:
+        tmp = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+        ImageDraw.Draw(tmp).text((20, 20), e, font=font, embedded_color=True)
+        box = tmp.getbbox()
+        if not box:
+            return None
+        tmp = tmp.crop(box)
+        k = size / max(tmp.size)
+        tmp = tmp.resize((max(1, int(tmp.width * k)), max(1, int(tmp.height * k))), Image.LANCZOS)
+        pad = 14
+        base = Image.new("RGBA", (tmp.width + pad * 2, tmp.height + pad * 2), (0, 0, 0, 0))
+        base.paste(tmp, (pad, pad), tmp)
+        alpha = base.split()[3].filter(ImageFilter.MaxFilter(13))
+        white = Image.new("RGBA", base.size, (255, 255, 255, 255))
+        white.putalpha(alpha)
+        white.alpha_composite(base)
+        return white
+    except Exception:
+        return None
+
+
+def audio_levels(audio_path, workdir):
+    wav = Path(workdir) / "levels.wav"
+    subprocess.run(["ffmpeg", "-y", "-i", str(audio_path), "-ac", "1", "-ar", "16000",
+                    "-f", "wav", str(wav)], check=True, capture_output=True)
+    with wave.open(str(wav)) as w:
+        raw = w.readframes(w.getnframes())
+    samples = array.array("h")
+    samples.frombytes(raw)
+    spf = 16000 // FPS
+    rms = []
+    for i in range(0, len(samples) - spf, spf):
+        chunk = samples[i:i + spf]
+        rms.append(math.sqrt(sum(x * x for x in chunk) / spf))
+    if not rms:
+        return []
+    ref = sorted(rms)[int(len(rms) * 0.9)] or 1.0
+    out, prev = [], 0.0
+    for r in rms:
+        v = min(1.0, r / ref)
+        v = 0.0 if v < 0.12 else v
+        prev = max(v, prev * 0.62)
+        out.append(prev)
+    return out
+
+
+# ------------------------------------------------------------------ the character
+def _e(d, cx, cy, rx, ry, fill=None, outline=None, width=0):
+    d.ellipse([(cx - rx) * SS, (cy - ry) * SS, (cx + rx) * SS, (cy + ry) * SS],
+              fill=fill, outline=outline, width=int(width * SS))
+
+
+def _line(d, p0, p1, width, fill=INK):
+    d.line([p0[0] * SS, p0[1] * SS, p1[0] * SS, p1[1] * SS], fill=fill, width=int(width * SS))
+    for p in (p0, p1):
+        _e(d, p[0], p[1], width / 2, width / 2, fill=fill)
+
+
+def _arc(d, box, a0, a1, width=9):
+    d.arc([box[0] * SS, box[1] * SS, box[2] * SS, box[3] * SS], a0, a1, fill=INK, width=int(width * SS))
+
+
+def draw_char(t, lvl, style, emo, punch):
+    img = Image.new("RGBA", (CH * SS, CH * SS), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    body, shade, accent = style["body"], style["shade"], style["accent"]
+    bob = math.sin(t * 7) * 6 - lvl * 14
+    sx, sy = 1 - 0.05 * lvl, 1 + 0.07 * lvl
+    hx, hy = 350, 300 + bob
+
+    # arms
+    for side in (-1, 1):
+        sh = (350 + side * 125, 560 + bob)
+        if punch:
+            hand = (350 + side * (190 + 20 * math.sin(t * 14)), 360 + bob + 18 * math.sin(t * 14 + side))
+        else:
+            lift = lvl * (110 if side == 1 else 40) + 8 * math.sin(t * 5 + side)
+            hand = (350 + side * (205 + 25 * lvl), 650 + bob - lift)
+        _line(d, sh, hand, 34, fill=INK)
+        _line(d, sh, hand, 22, fill=body)
+        _e(d, hand[0], hand[1], 24, 24, fill=body, outline=INK, width=6)
+
+    # torso + head
+    _e(d, 350, 600 + bob * 0.5, 135, 95, fill=shade, outline=INK, width=7)
+    _e(d, hx, hy, 235 * sx, 215 * sy, fill=body, outline=INK, width=8)
+    _e(d, hx - 140, hy + 60, 30, 19, fill=(255, 135, 155))
+    _e(d, hx + 140, hy + 60, 30, 19, fill=(255, 135, 155))
+
+    # eyes + brows
+    blink_phase = t % 3.4
+    blink = 1 - abs(blink_phase - 0.08) / 0.08 if blink_phase < 0.16 else 0.0
+    gx, gy = math.sin(t * 0.9) * 10, math.cos(t * 1.3) * 6
+    for side in (-1, 1):
+        ex, ey = hx + side * 78, hy - 28
+        ry = max(5, 62 * (1 - blink))
+        _e(d, ex, ey, 52, ry, fill=(255, 255, 255), outline=INK, width=6)
+        if ry > 22:
+            pr = 23 * emo["pupil"]
+            px, py = ex + gx, ey + gy
+            _e(d, px, py, pr, pr, fill=INK)
+            _e(d, px - 7, py - 8, 7, 7, fill=(255, 255, 255))
+        rz = emo["raise_"] + 8 * lvl + (10 if punch else 0) + (emo["asym"] if side == 1 else 0)
+        a = emo["tilt"] * (1.0 - 0.5 * lvl)
+        by = ey - 85 - rz
+        _line(d, (ex - 42, by + side * a), (ex + 42, by - side * a), 12)
+
+    # mouth
+    mx, my = hx, hy + 105
+    if lvl < 0.08:
+        idle = emo["idle"]
+        if idle == "smile":
+            _arc(d, (mx - 62, my - 38, mx + 62, my + 28), 15, 165)
+        elif idle == "frown":
+            _arc(d, (mx - 52, my + 5, mx + 52, my + 65), 200, 340)
+        elif idle == "smirk":
+            _arc(d, (mx - 40, my - 30, mx + 80, my + 20), 20, 110)
+        elif idle == "o":
+            _e(d, mx, my + 10, 24, 30, fill=(120, 30, 50), outline=INK, width=7)
+        elif idle == "wobble":
+            pts = [(mx - 55 + i * 22, my + 12 + (9 if i % 2 else -9)) for i in range(6)]
+            d.line([(x * SS, y * SS) for x, y in pts], fill=INK, width=8 * SS, joint="curve")
+        else:
+            _line(d, (mx - 40, my + 8), (mx + 40, my + 8), 9)
+    else:
+        mh = 8 + 98 * lvl
+        _e(d, mx, my + mh / 4, 58 - 8 * lvl, mh / 2, fill=(120, 30, 50), outline=INK, width=7)
+        if mh > 44:
+            _e(d, mx, my + mh * 0.62, 30, min(20, mh * 0.2), fill=(255, 120, 140))
+
+    # emotion extras
+    extra = emo["extra"]
+    if extra == "sweat":
+        x, y = hx + 178, hy - 110 + 10 * math.sin(t * 4)
+        d.polygon([(x * SS, (y - 30) * SS), ((x - 17) * SS, (y + 6) * SS), ((x + 17) * SS, (y + 6) * SS)],
+                  fill=(120, 200, 255))
+        _e(d, x, y + 8, 17, 17, fill=(120, 200, 255), outline=INK, width=4)
+    elif extra == "vein":
+        x, y = hx + 150, hy - 165
+        for a0, b0 in (((-18, -6), (-4, -6)), ((-4, -6), (-4, -20)), ((18, 6), (4, 6)), ((4, 6), (4, 20))):
+            _line(d, (x + a0[0], y + a0[1]), (x + b0[0], y + b0[1]), 7, fill=(225, 40, 40))
+    elif extra == "tear":
+        _e(d, hx - 96, hy + 28 + (t * 70) % 45, 9, 14, fill=(120, 200, 255), outline=INK, width=3)
+
+    # accessories
+    acc = style["acc"]
+    if "mustache" in acc:
+        _e(d, mx - 32, hy + 72, 46, 17, fill=(70, 40, 30))
+        _e(d, mx + 32, hy + 72, 46, 17, fill=(70, 40, 30))
+    if "glasses" in acc:
+        for side in (-1, 1):
+            _e(d, hx + side * 78, hy - 28, 70, 70, outline=INK, width=9)
+        _line(d, (hx - 10, hy - 30), (hx + 10, hy - 30), 9)
+    if "beanie" in acc or "cap" in acc:
+        d.pieslice([(hx - 225) * SS, (hy - 290) * SS, (hx + 225) * SS, hy * SS],
+                   180, 360, fill=accent, outline=INK, width=7 * SS)
+        if "beanie" in acc:
+            d.rounded_rectangle([(hx - 236) * SS, (hy - 175) * SS, (hx + 236) * SS, (hy - 118) * SS],
+                                radius=26 * SS, fill=tuple(min(255, c + 30) for c in accent),
+                                outline=INK, width=7 * SS)
+            _e(d, hx, hy - 292, 32, 32, fill=(255, 255, 255), outline=INK, width=6)
+        else:
+            d.polygon([((hx - 30) * SS, (hy - 150) * SS), ((hx + 265) * SS, (hy - 128) * SS),
+                       ((hx + 250) * SS, (hy - 98) * SS), ((hx - 30) * SS, (hy - 120) * SS)],
+                      fill=tuple(max(0, c - 40) for c in accent), outline=INK, width=6 * SS)
+    if acc == "none":
+        for off in (-35, 0, 35):
+            _line(d, (hx + off, hy - 208), (hx + off * 1.9, hy - 262 + abs(off) * 0.2), 9)
+    return img.reduce(SS)
+
+
+def compose(base, t, dt_line, sticker, dt_sticker, punch_dt):
+    """Apply entrance, per-line pop, punchline shake, then sticker."""
+    s = 1.0 + 0.12 * math.exp(-10 * dt_line)
+    if t < 0.45:
+        s *= max(0.05, ease_out_back(t / 0.45))
+    canvas = Image.new("RGBA", (CH, CH), (0, 0, 0, 0))
+    im = base if abs(s - 1) < 0.003 else base.resize((int(CH * s), int(CH * s)), Image.BILINEAR)
+    ox = (CH - im.width) // 2
+    oy = CH - im.height
+    if 0 <= punch_dt < 0.5:
+        ox += int(random.uniform(-9, 9) * (1 - punch_dt / 0.5))
+        oy += int(random.uniform(-7, 7) * (1 - punch_dt / 0.5))
+    canvas.paste(im, (ox, oy), im)
+    if sticker is not None and dt_sticker >= 0:
+        k = max(0.05, ease_out_back(dt_sticker / 0.28)) * (1 + 0.04 * math.sin(t * 8))
+        st = sticker.resize((max(1, int(sticker.width * k)), max(1, int(sticker.height * k))), Image.BILINEAR)
+        st = st.rotate(9 * math.sin(t * 5), expand=True, resample=Image.BILINEAR)
+        canvas.alpha_composite(st.crop((0, 0, st.width, st.height)),
+                               (min(CH - st.width, max(0, 575 - st.width // 2)), max(0, 120 - st.height // 2)))
+    return canvas
+
+
+# ------------------------------------------------------------------ captions + cuts + progress
+def build_captions(lines, durs, starts, total, lang, font):
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,{font},104,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,10,3,5,70,70,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+    def tm(x):
+        return f"{int(x // 3600)}:{int(x % 3600 // 60):02d}:{x % 60:05.2f}"
+
+    ev = []
+    # progress bar (grows across the whole video)
+    ev.append(f"Dialogue: 5,{tm(0)},{tm(total)},Default,,0,0,0,,"
+              f"{{\\an7\\pos(0,0)\\p1\\bord0\\shad0\\1c&H00D5FF&\\fscx1\\t(0,{int(total * 1000)},\\fscx100)}}"
+              f"m 0 0 l 1080 0 1080 16 0 16{{\\p0}}")
+    # white flash on every cut
+    for st in starts[1:]:
+        ev.append(f"Dialogue: 4,{tm(st)},{tm(st + 0.22)},Default,,0,0,0,,"
+                  f"{{\\an7\\pos(0,0)\\p1\\bord0\\shad0\\1c&HFFFFFF&\\alpha&H60&\\fad(0,200)}}"
+                  f"m 0 0 l 1080 0 1080 1920 0 1920{{\\p0}}")
+
+    for line, dur, t in zip(lines, durs, starts):
+        text = line.replace("{", "(").replace("}", ")").replace("\n", " ")
+        words = text.split()
+        if not words:
+            continue
+        w = [len(x) + (4 if x[-1] in ",;:" else 7 if x[-1] in ".?!" else 0) + 2 for x in words]
+        tot = sum(w)
+        s_list, acc = [], 0.0
+        for x in w:
+            s_list.append(t + dur * acc / tot)
+            acc += x
+        e_list = s_list[1:] + [t + dur]
+        shown = [x.upper() if lang == "en" else x for x in words]
+        for ci in range(0, len(words), 3):
+            chunk = range(ci, min(ci + 3, len(words)))
+            for k in chunk:
+                parts = [("{\\c&H00D5FF&}" + shown[j] + "{\\c&HFFFFFF&}") if j == k else shown[j] for j in chunk]
+                pop = "{\\an5\\pos(540,560)\\fscx82\\fscy82\\t(0,110,\\fscx100\\fscy100)}"
+                ev.append(f"Dialogue: 1,{tm(s_list[k])},{tm(e_list[k])},Default,,0,0,0,,{pop}{' '.join(parts)}")
+    return header + "\n".join(ev)
+
+
+# ------------------------------------------------------------------ render
+def _own_music():
+    folder = Path(__file__).parent / "music"
+    if not folder.exists():
+        return None
+    files = [p for p in folder.iterdir() if p.suffix.lower() in (".mp3", ".wav", ".m4a", ".ogg")]
+    return random.choice(files) if files else None
+
+
+def render(d, idea, durs, total, lang, font, have_bg):
+    d = Path(d)
+    n = len(durs)
+    starts = [sum(durs[:i]) for i in range(n)]
+    speech_end = sum(durs)
+
+    emotions = (list(idea.get("emotions") or []) + ["neutral"] * n)[:n]
+    emotions = [e if e in EMOTIONS else "neutral" for e in emotions]
+    emojis = (list(idea.get("emojis") or []) + [""] * n)[:n]
+    stickers = [emoji_image(e) if e else None for e in emojis]
+
+    (d / "captions.ass").write_text(build_captions(idea["lines"], durs, starts, total, lang, font), "utf-8")
+    levels = audio_levels(d / "narration.m4a", d)
+
+    body, shade, accent = random.choice(PALETTES)
+    style = {"body": body, "shade": shade, "accent": accent,
+             "acc": random.choice(["none", "glasses", "beanie", "glasses+beanie", "cap",
+                                   "mustache", "glasses+mustache", "cap+mustache"])}
+
+    # ---- audio: music + sound effects
+    events = [(0.0, "pop", 0.5)]
+    for i in range(1, n):
+        events.append((max(0, starts[i] - 0.12), "whoosh", 0.45))
+    for i in range(n):
+        if stickers[i] is not None:
+            events.append((starts[i] + 0.05, "pop", 0.55))
+    events.append((speech_end + 0.02, random.choice(["rimshot", "rimshot", "boing", "ding"]), 0.8))
+    sfx.sfx_track(d / "sfx.wav", total, events)
+    own = _own_music()
+    if own:
+        music_in = ["-stream_loop", "-1", "-i", str(own)]
+    else:
+        sfx.music_track(d / "music.wav", total)
+        music_in = ["-i", "music.wav"]
+
+    # ---- background
+    if have_bg:
+        bg_in = ["-stream_loop", "-1", "-i", "bg.mp4"]
+        bg_filter = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+                     "setsar=1,eq=brightness=-0.12")
+    else:
+        c = random.choice(GRADIENTS)
+        bg_in = ["-f", "lavfi", "-i",
+                 f"gradients=s=1080x1920:r={FPS}:c0={c[0]}:c1={c[1]}:c2={c[2]}:nb_colors=3:speed=0.04"]
+        cuts = "+".join(f"gte(t,{s:.2f})" for s in starts[1:]) or "0"
+        bg_filter = f"hue=h='4*t+20*({cuts})',setsar=1"
+
+    inputs = [*bg_in, "-i", "narration.m4a",
+              "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{CH}x{CH}", "-r", str(FPS), "-i", "-",
+              *music_in, "-i", "sfx.wav"]
+    fc = (f"[0:v]{bg_filter}[bg];[2:v]format=rgba,scale=820:820[ch];"
+          f"[bg][ch]overlay=x=(W-w)/2:y=880:shortest=1[v1];"
+          f"[v1]ass=captions.ass,format=yuv420p[v];"
+          f"[1:a]asplit=2[v1a][v2a];"
+          f"[3:a]volume=0.22[m0];[m0][v2a]sidechaincompress=threshold=0.04:ratio=8:attack=15:release=300[md];"
+          f"[4:a]volume=0.9[sx];"
+          f"[v1a][md][sx]amix=inputs=3:duration=longest:normalize=0,alimiter=limit=0.95[a]")
+    cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+           "-t", f"{total:.2f}", "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
+           "-crf", "21", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "video.mp4"]
+    log = open(d / "ffmpeg.log", "w")
+    proc = subprocess.Popen(cmd, cwd=d, stdin=subprocess.PIPE, stdout=log, stderr=log)
+
+    n_frames = int(total * FPS) + 1
+    last_start = starts[-1]
+    li = 0
+    try:
+        for i in range(n_frames):
+            t = i / FPS
+            while li + 1 < n and t >= starts[li + 1]:
+                li += 1
+            lvl = levels[i] if i < len(levels) else 0.0
+            punch = t >= last_start
+            base = draw_char(t, lvl, style, EMOTIONS[emotions[li]], punch)
+            frame = compose(base, t, t - starts[li], stickers[li], t - starts[li],
+                            (t - last_start) if punch else -1)
+            proc.stdin.write(frame.tobytes())
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    proc.wait()
+    log.close()
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg failed:\n" + (d / "ffmpeg.log").read_text()[-1800:])
