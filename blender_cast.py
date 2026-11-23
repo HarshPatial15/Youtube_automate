@@ -6,6 +6,7 @@ blender --background --python blender_cast.py -- --character dadi --emotion happ
 
 import math
 import os
+import shutil
 import sys
 
 import bpy
@@ -96,6 +97,28 @@ def torus(name, location, major_radius, minor_radius, mat, rotation=(0, 0, 0)):
     obj.name = name
     obj.data.materials.append(mat)
     return obj
+    return obj
+
+
+def mouth_curve(name, mat):
+    data = bpy.data.curves.new(name, "CURVE")
+    data.dimensions = "3D"
+    data.bevel_depth = 0.045
+    data.bevel_resolution = 4
+    spline = data.splines.new("BEZIER")
+    spline.bezier_points.add(4)
+    for point, co in zip(
+        spline.bezier_points,
+        ((-0.52, -1.34, 2.82), (-0.28, -1.38, 2.62), (0, -1.39, 2.56),
+         (0.28, -1.38, 2.62), (0.52, -1.34, 2.82)),
+    ):
+        point.co = co
+        point.handle_left_type = "AUTO"
+        point.handle_right_type = "AUTO"
+    obj = bpy.data.objects.new(name, data)
+    bpy.context.collection.objects.link(obj)
+    obj.data.materials.append(mat)
+    return obj
 
 
 def add_camera_and_lights():
@@ -168,12 +191,12 @@ def build_character(character, emotion):
         brow.data.materials.append(hair)
 
     mouth_open = emotion in ("happy", "shocked", "panic")
-    if mouth_open:
-        sphere("Mouth", (0, -1.31, 2.70), (0.62, 0.10, 0.42), mouth)
-        sphere("Tongue", (0, -1.42, 2.55), (0.38, 0.035, 0.13), pink)
-    else:
-        torus("Smile", (0, -1.31, 2.68), 0.50, 0.055, mouth,
-              rotation=(math.radians(75), 0, 0))
+    open_mouth = sphere("Mouth", (0, -1.31, 2.70), (0.62, 0.10, 0.42), mouth)
+    tongue = sphere("Tongue", (0, -1.42, 2.55), (0.38, 0.035, 0.13), pink)
+    smile = mouth_curve("Smile", mouth)
+    open_mouth.hide_render = not mouth_open
+    tongue.hide_render = not mouth_open
+    smile.hide_render = mouth_open
 
     # Simple recognizable hairstyles.
     if hair_style in ("bun", "pigtails"):
@@ -207,11 +230,13 @@ def build_character(character, emotion):
     floor = bpy.context.object
     floor.name = "Floor"
     floor.data.materials.append(floor_mat)
+    floor.hide_render = True
 
     world = bpy.context.scene.world
     world.use_nodes = True
     world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.025, 0.018, 0.045, 1)
     world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.38
+    return open_mouth, tongue, smile
 
 
 def configure_render(output):
@@ -239,13 +264,26 @@ def main():
     character = arg("character", "bobo")
     emotion = arg("emotion", "happy")
     output = arg("output", os.path.join(os.getcwd(), "output", f"{character}-3d.png"))
+    talk_output = arg("talk-output")
     os.makedirs(os.path.dirname(output), exist_ok=True)
+    if talk_output:
+        os.makedirs(os.path.dirname(talk_output), exist_ok=True)
     reset_scene()
     add_camera_and_lights()
-    build_character(character, emotion)
+    open_mouth, tongue, smile = build_character(character, emotion)
     configure_render(output)
     bpy.ops.render.render(write_still=True)
     print("3D preview:", output)
+    if talk_output:
+        if emotion in ("happy", "shocked", "panic"):
+            shutil.copyfile(output, talk_output)
+        else:
+            open_mouth.hide_render = False
+            tongue.hide_render = False
+            smile.hide_render = True
+            bpy.context.scene.render.filepath = talk_output
+            bpy.ops.render.render(write_still=True)
+        print("3D talking preview:", talk_output)
 
 
 main()

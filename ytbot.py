@@ -240,7 +240,7 @@ SCHEMA = ('{"title": "max 60 chars, curiosity or funny", "description": "1-2 lin
           '"keywords": "2-3 English words to search a vertical stock video background", '
           '"lines": ["line 1 (hook)", "..."], '
           '"speakers": ["bobo|dadi|dada|chintu|pinky|mummy|papa, one per line"], '
-          '"emotions": ["one per line, from: neutral, happy, smug, angry, shocked, sad, panic"], '
+          '"emotions": ["speaker expression per line: neutral, happy, smug, angry, shocked, sad, panic"], '
           '"emojis": ["one emoji per line that illustrates the joke beat, or empty string"]}')
 
 
@@ -276,18 +276,19 @@ def generate_idea(db):
                        f"(views {v['views']}, likes {v['likes']}, comments {v['comments']}{ret})")
         return "\n".join(out)
 
-    feedback = "No performance data yet. Try a variety of styles."
+    feedback = "Use a concise, relatable POV skit with one clear everyday problem."
     if len(scored) >= 2:
         k = min(3, len(scored) // 2)  # never list the same video as both best and worst
         by_style = {}
         for v in scored:
             by_style.setdefault(v.get("style"), []).append(v["score"])
-        best_style = max(by_style, key=lambda k: sum(by_style[k]) / len(by_style[k]))
-        if random.random() < 0.7:  # exploit what works
-            directive = (f'Use the format "{best_style}" (it performs best) but with a completely NEW topic '
-                         f"and a different hook wording.")
-        else:  # explore something new so the bot keeps discovering
-            directive = f"EXPERIMENT: use a NEW format that is not any of: {', '.join(map(str, by_style))}."
+        prior = sum(v["score"] for v in scored) / len(scored)
+        best_style = max(
+            by_style,
+            key=lambda style: (sum(by_style[style]) + 2 * prior) / (len(by_style[style]) + 2),
+        )
+        directive = (f'Use the format "{best_style}" because it is the strongest repeatable performer; '
+                     "choose a completely NEW situation and hook.")
         feedback = (
             f"BEST performing videos:\n{fmt(scored[:k])}\n\nWORST performing videos:\n{fmt(scored[-k:])}\n\n"
             "Copy what the best ones do (topic type, hook style, pacing, emotion). Avoid patterns of the worst. "
@@ -295,8 +296,6 @@ def generate_idea(db):
         )
     recent = "\n".join(f"- {v['title']}" for v in db[-25:]) or "none"
     lang = "Hindi (Devanagari script)" if LANGUAGE == "hi" else "English"
-    cast_text, _ = cast_model.cast_prompt()
-
     prompt = f"""You write scripts for YouTube Shorts comedy.
 Channel concept: {NICHE}
 Language of narration: {lang}
@@ -307,19 +306,19 @@ Recent titles (do not repeat):
 {recent}
 
 Write 3 DIFFERENT candidate scripts. Rules for each:
-- Line 1 is a HOOK that stops the scroll in 2 seconds (a bold claim, a weird situation, or a question).
-- 6 to 9 lines, 70-100 words total (under 45 seconds spoken). The LAST line is the punchline with a surprising twist.
-- Voice: a real stand-up comedian with a cartoon character called Bobo: specific small details, exaggeration, rule of three, an unexpected twist. NOT generic, NOT motivational, no cliches like "we've all been there".
-- Cast: use a funny family conversation with the cast whenever it fits.
-  Available cast:
-{cast_text}
-  Give 2 or more characters speaking roles when the scene is better as a reaction conversation.
-  speakers names must come from: bobo, dadi, dada, chintu, pinky, mummy, papa.
-- Every speaker gets a clear, natural line. Reactions can be short (for example "अरे बाप रे!" or "क्या!").
-- Add visual reaction beats: a character pauses, looks at the speaker, points, flinches, or delivers the punchline.
-- Alternate speakers quickly in the final 3 lines so the scene feels like a conversation, not a monologue.
+- Follow the channel's proven concise POV-skits: a relatable everyday situation, a clear escalation, and one sharp punchline.
+- Keep Bobo as the narrator; use at most one familiar supporting cast member, and only if the premise needs them.
+- Do not force family roleplay, extra speakers, strange character pairings, talking objects, or random surreal twists.
+- Use an existing cast character only when that specific role naturally makes the joke funnier; never invent names or personalities.
+- Line 1 is a concrete, instantly understandable hook that creates a funny problem in under 2 seconds.
+- Use 6 to 8 short lines and 40-65 spoken words total (roughly 15-30 seconds). No setup padding.
+- Every line must escalate the same situation; remove filler and generic reactions.
+- The final line must flip the audience's expectation with a clear, specific punchline or callback.
+- Use natural spoken Hindi, not translated phrasing or random wordplay.
+- Voice: a sharp stand-up comedian, with specific details and escalating exaggeration. No generic motivation or cliches.
+- Use "bobo" for nearly every line; never use more than two speaker names in one script.
 - Short spoken sentences (max 12 words each), easy to say out loud.
-- emotions: how Bobo's face should look on each line (the punchline is usually smug or shocked).
+- emotions: the active speaker's face on each line (save the strongest reaction for the punchline).
 - No hate, no real people, no copyrighted characters.
 
 Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
@@ -347,8 +346,9 @@ Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
     judge = f"""You are a ruthless comedy editor for YouTube Shorts. Here are {len(cands)} candidate scripts:
 {json.dumps(cands, ensure_ascii=False)}
 
-Score each 1-10 for: hook strength in the first 2 seconds, originality, punchline surprise, ease of saying aloud.
-Pick the best one, then REWRITE it to be funnier: sharper hook, tighter lines (max 12 words each), a stronger twist.
+Score each 1-10 for: hook clarity, relatability, originality, escalation, punchline surprise, and natural Hindi delivery.
+Reject forced cast dialogue, more than two speakers, filler, weak endings, and unclear setups. Pick the best one, then rewrite it
+to be funnier without changing its premise: sharper hook, tighter lines (max 10 words each), stronger twist.
 Keep the same JSON fields and the same number of emotions/emojis as lines.
 Return ONLY JSON: {{"scores": [numbers], "best": index_starting_at_0, "improved": {SCHEMA}}}"""
     try:
@@ -391,9 +391,9 @@ def probe(path):
 
 
 VOICE_STYLE = {  # (rate, pitch) per emotion = a bit of acting
-    "neutral": ("+8%", "+0Hz"), "happy": ("+12%", "+4Hz"), "smug": ("+2%", "-3Hz"),
-    "angry": ("+16%", "+3Hz"), "shocked": ("+10%", "+8Hz"), "sad": ("-6%", "-6Hz"),
-    "panic": ("+22%", "+6Hz"),
+    "neutral": ("+3%", "+0Hz"), "happy": ("+7%", "+2Hz"), "smug": ("+1%", "-1Hz"),
+    "angry": ("+8%", "+2Hz"), "shocked": ("+6%", "+4Hz"), "sad": ("-4%", "-3Hz"),
+    "panic": ("+10%", "+3Hz"),
 }
 
 

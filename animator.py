@@ -354,29 +354,40 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo"):
     return img.reduce(SS)
 
 
-def compose(base, t, dt_line, sticker, dt_sticker, punch_dt, companion=None, speaker="bobo", cast_size=1.0):
+def _pose_sprite(sprite, t, motion, phase, size):
+    motion = max(0.0, min(1.0, motion))
+    scale = 1 + 0.04 * math.sin(t * 5 + phase) + 0.035 * motion
+    angle = 4.5 * math.sin(t * 3.4 + phase) + 2.5 * motion
+    w = max(1, int(size * scale))
+    h = max(1, int(size * scale))
+    posed = sprite.resize((w, h), Image.BICUBIC)
+    posed = posed.rotate(angle, resample=Image.BICUBIC, expand=True)
+    bob = int(13 * math.sin(t * 6 + phase) - 10 * motion)
+    return posed, bob
+
+
+def compose(base, t, dt_line, sticker, dt_sticker, punch_dt, companion=None, speaker="bobo",
+            cast_size=1.0, motion=0.0, companion_speaker=None):
     """Apply entrance, per-line pop, punchline shake, then sticker."""
     s = cast_size * (1.0 + 0.12 * math.exp(-10 * dt_line))
     if t < 0.45:
         s *= max(0.05, ease_out_back(t / 0.45))
     canvas = Image.new("RGBA", (CH, CH), (0, 0, 0, 0))
     if companion is not None:
-        im = base.resize((530, 530), Image.BILINEAR)
-        ct = companion.resize((390, 390), Image.BILINEAR)
-        active_left = speaker not in ("bobo",)
-        ox = 20 if active_left else 180
-        oy = 170
-        cx = 330 if active_left else 0
-        cy = 270
-        canvas.alpha_composite(ct, (cx, cy))
+        im, active_bob = _pose_sprite(base, t, motion, 0.0, 490)
+        ct, companion_bob = _pose_sprite(companion, t, 0.12, 2.2, 450)
+        canvas.alpha_composite(im, (max(0, (490 - im.width) // 2),
+                                    max(0, 100 + active_bob + (490 - im.height) // 2)))
+        canvas.alpha_composite(ct, (max(0, 280 + (450 - ct.width) // 2),
+                                    max(0, 130 + companion_bob + (450 - ct.height) // 2)))
     else:
         im = base if abs(s - 1) < 0.003 else base.resize((int(CH * s), int(CH * s)), Image.BILINEAR)
         ox = (CH - im.width) // 2
         oy = CH - im.height
-    if 0 <= punch_dt < 0.5:
-        ox += int(random.uniform(-9, 9) * (1 - punch_dt / 0.5))
-        oy += int(random.uniform(-7, 7) * (1 - punch_dt / 0.5))
-    canvas.paste(im, (ox, oy), im)
+        if 0 <= punch_dt < 0.5:
+            ox += int(random.uniform(-9, 9) * (1 - punch_dt / 0.5))
+            oy += int(random.uniform(-7, 7) * (1 - punch_dt / 0.5))
+        canvas.paste(im, (ox, oy), im)
     if speaker != "bobo":
         label = cast_model.CAST.get(speaker, cast_model.CAST["bobo"])["label"].upper()
         d = ImageDraw.Draw(canvas)
@@ -385,17 +396,31 @@ def compose(base, t, dt_line, sticker, dt_sticker, punch_dt, companion=None, spe
         except OSError:
             font = ImageFont.load_default()
         box = d.textbbox((0, 0), label, font=font)
-        x, y = 540 - (box[2] - box[0]) // 2, 1020
+        x, y = (245 if companion is not None else CH // 2) - (box[2] - box[0]) // 2, 595
         pad = 18
         d.rounded_rectangle((x - pad, y - 8, x + box[2] - box[0] + pad, y + box[3] + 10),
                             radius=22, fill=(255, 255, 255, 235), outline=INK, width=5)
+        d.text((x, y), label, font=font, fill=INK)
+    if companion is not None and companion_speaker and companion_speaker != "bobo":
+        label = cast_model.CAST.get(companion_speaker, cast_model.CAST["bobo"])["label"].upper()
+        d = ImageDraw.Draw(canvas)
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 34)
+        except OSError:
+            font = ImageFont.load_default()
+        box = d.textbbox((0, 0), label, font=font)
+        x, y = 505 - (box[2] - box[0]) // 2, 595
+        pad = 16
+        d.rounded_rectangle((x - pad, y - 8, x + box[2] - box[0] + pad, y + box[3] + 10),
+                            radius=20, fill=(255, 255, 255, 235), outline=INK, width=5)
         d.text((x, y), label, font=font, fill=INK)
     if sticker is not None and dt_sticker >= 0:
         k = max(0.05, ease_out_back(dt_sticker / 0.28)) * (1 + 0.04 * math.sin(t * 8))
         st = sticker.resize((max(1, int(sticker.width * k)), max(1, int(sticker.height * k))), Image.BILINEAR)
         st = st.rotate(9 * math.sin(t * 5), expand=True, resample=Image.BILINEAR)
-        canvas.alpha_composite(st.crop((0, 0, st.width, st.height)),
-                               (min(CH - st.width, max(0, 575 - st.width // 2)), max(0, 120 - st.height // 2)))
+        x = max(8, min(CH - st.width - 8, 80 - st.width // 2))
+        y = max(8, min(CH - st.height - 8, 18))
+        canvas.alpha_composite(st, (x, y))
     return canvas
 
 
@@ -473,38 +498,61 @@ def _blender_binary():
     return None
 
 
+def _blender_path_arg(path, blender):
+    """Translate WSL paths when launching the Windows Blender executable."""
+    if os.name == "nt" or Path(blender).suffix.lower() != ".exe":
+        return str(path)
+    wslpath = shutil.which("wslpath")
+    if not wslpath:
+        raise RuntimeError("wslpath is required to pass WSL file paths to Windows Blender.")
+    result = subprocess.run(
+        [wslpath, "-w", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
 def get_3d_sprite(speaker, emotion):
-    """Render and cache one real 3D cast PNG per speaker/emotion."""
-    cache = Path(__file__).parent / "cache" / "3d-cast"
+    """Render closed-mouth and talking poses for one real 3D cast character."""
+    cache = Path(__file__).parent / "cache" / "3d-cast-v3"
     cache.mkdir(parents=True, exist_ok=True)
     output = cache / f"{speaker}-{emotion}.png"
-    if output.is_file():
+    talk_output = cache / f"{speaker}-{emotion}-talk.png"
+    if output.is_file() and talk_output.is_file():
         try:
-            return Image.open(output).convert("RGBA")
+            return (Image.open(output).convert("RGBA"),
+                    Image.open(talk_output).convert("RGBA"))
         except Exception:
             output.unlink(missing_ok=True)
+            talk_output.unlink(missing_ok=True)
 
     blender = _blender_binary()
     if not blender:
-        return None
+        return None, None
     glb_script = Path(__file__).parent / "blender_glb_cast.py"
     procedural_script = Path(__file__).parent / "blender_cast.py"
     # GLB source tests are preserved for future retraining, but are not production-quality yet.
     script = procedural_script if procedural_script.is_file() else glb_script
+    script_arg = _blender_path_arg(script, blender)
+    output_arg = _blender_path_arg(output, blender)
     result = subprocess.run(
-        [blender, "--background", "--python", str(script), "--",
-         "--character", speaker, "--emotion", emotion, "--output", str(output)],
+        [blender, "--background", "--python", script_arg, "--",
+         "--character", speaker, "--emotion", emotion, "--output", output_arg,
+         "--talk-output", _blender_path_arg(talk_output, blender)],
         capture_output=True,
         text=True,
     )
-    if result.returncode == 0 and output.is_file():
+    if result.returncode == 0 and output.is_file() and talk_output.is_file():
         try:
-            return Image.open(output).convert("RGBA")
+            return (Image.open(output).convert("RGBA"),
+                    Image.open(talk_output).convert("RGBA"))
         except Exception:
             pass
     print(f"3D sprite unavailable for {speaker}/{emotion}:",
           (result.stderr or result.stdout)[-600:])
-    return None
+    return None, None
 
 
 def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
@@ -516,14 +564,32 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     emotions = (list(idea.get("emotions") or []) + ["neutral"] * n)[:n]
     emotions = [e if e in EMOTIONS else "neutral" for e in emotions]
     emojis = (list(idea.get("emojis") or []) + [""] * n)[:n]
-    stickers = [emoji_image(e) if e else None for e in emojis]
+    stickers = [emoji_image(e, size=135) if e else None for e in emojis]
 
     speakers = idea.get("speakers") or ["bobo"] * n
+
+    def other_speaker(index):
+        for candidate in range(index + 1, n):
+            if speakers[candidate] != speakers[index]:
+                return speakers[candidate]
+        for candidate in range(index - 1, -1, -1):
+            if speakers[candidate] != speakers[index]:
+                return speakers[candidate]
+        return "bobo"
+
     sprite_cache = {}
     if visual_mode == "3d":
-        for speaker, emotion in set(zip(speakers, emotions)):
+        sprite_keys = set()
+        for i, speaker in enumerate(speakers):
             if speaker != "bobo":
-                sprite_cache[(speaker, emotion)] = get_3d_sprite(speaker, emotion)
+                sprite_keys.add((speaker, emotions[i]))
+            companion_speaker = other_speaker(i)
+            if companion_speaker != "bobo":
+                sprite_keys.add((companion_speaker, "neutral"))
+        for speaker, emotion in sprite_keys:
+            closed, talking = get_3d_sprite(speaker, emotion)
+            sprite_cache[(speaker, emotion, False)] = closed
+            sprite_cache[(speaker, emotion, True)] = talking
 
     (d / "captions.ass").write_text(build_captions(idea["lines"], durs, starts, total, lang, font), "utf-8")
     levels = audio_levels(d / "narration.m4a", d)
@@ -534,13 +600,13 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
                                    "mustache", "glasses+mustache", "cap+mustache"])}
 
     # ---- audio: music + sound effects
-    events = [(0.0, "pop", 0.5)]
+    events = [(0.0, "pop", 0.20)]
     for i in range(1, n):
-        events.append((max(0, starts[i] - 0.12), "whoosh", 0.45))
+        events.append((max(0, starts[i] - 0.12), "whoosh", 0.12))
     for i in range(n):
         if stickers[i] is not None:
-            events.append((starts[i] + 0.05, "pop", 0.55))
-    events.append((speech_end + 0.02, random.choice(["rimshot", "rimshot", "boing", "ding"]), 0.8))
+            events.append((starts[i] + 0.05, "pop", 0.18))
+    events.append((speech_end + 0.02, random.choice(["rimshot", "rimshot", "boing", "ding"]), 0.28))
     sfx.sfx_track(d / "sfx.wav", total, events)
     own = _own_music()
     if own:
@@ -566,16 +632,18 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
               "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{CH}x{CH}", "-r", str(FPS), "-i", "-",
               *music_in, "-i", "sfx.wav"]
     fc = (f"[0:v]{bg_filter}[bg];[2:v]format=rgba,scale=760:760[ch];"
-          f"[bg][ch]overlay=x=(W-w)/2:y=920:shortest=1[v1];"
+          f"[bg][ch]overlay=x=(W-w)/2:y=760:shortest=1[v1];"
           f"[v1]ass=captions.ass,format=yuv420p[v];"
-          f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=7,asplit=2[v1a][v2a];"
-          f"[3:a]volume=0.10[m0];[m0][v2a]sidechaincompress=threshold=0.025:ratio=10:attack=12:release=220[md];"
-          f"[4:a]volume=0.75[sx];"
-          f"[v1a][md][sx]amix=inputs=3:duration=longest:normalize=0,alimiter=limit=0.95[a]")
+          f"[1:a]asplit=2[voice][side];"
+          f"[3:a]volume=0.045[m0];[m0][side]sidechaincompress=threshold=0.025:ratio=12:attack=10:release=260[md];"
+          f"[4:a]volume=0.20[sx];"
+          f"[voice][md][sx]amix=inputs=3:duration=longest:normalize=0,"
+          f"loudnorm=I=-16:TP=-1.5:LRA=7,alimiter=limit=0.92,aresample=48000[a]")
     ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [ffmpeg_bin, "-y", *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
            "-t", f"{total:.2f}", "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
-           "-crf", "21", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "video.mp4"]
+           "-crf", "21", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+           "-movflags", "+faststart", "video.mp4"]
     log = open(d / "ffmpeg.log", "w")
     proc = subprocess.Popen(cmd, cwd=d, stdin=subprocess.PIPE, stdout=log, stderr=log)
 
@@ -590,18 +658,22 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
             lvl = levels[i] if i < len(levels) else 0.0
             punch = t >= last_start
             speaker = speakers[li]
-            sprite = sprite_cache.get((speaker, emotions[li]))
+            sprite = sprite_cache.get((speaker, emotions[li], lvl > 0.12))
             if sprite is not None:
                 base = sprite
             else:
                 base = draw_char(t, lvl, style, EMOTIONS[emotions[li]], punch, speaker)
+            companion_speaker = other_speaker(li)
             companion = None
-            if speaker != "bobo":
-                companion_speaker = speakers[li - 1] if li > 0 and speakers[li - 1] != speaker else "bobo"
-                companion = draw_char(t + 0.15, 0.0, style, EMOTIONS["happy"], False, companion_speaker)
+            if companion_speaker != speaker:
+                companion = sprite_cache.get((companion_speaker, "neutral", False))
+                if companion is None:
+                    companion = draw_char(t + 0.15, 0.08, style, EMOTIONS["happy"], False,
+                                          companion_speaker)
             frame = compose(base, t, t - starts[li], stickers[li], t - starts[li],
                             (t - last_start) if punch else -1, companion, speaker,
-                            cast_model.CAST.get(speaker, cast_model.CAST["bobo"])["size"])
+                            cast_model.CAST.get(speaker, cast_model.CAST["bobo"])["size"], lvl,
+                            companion_speaker)
             proc.stdin.write(frame.tobytes())
         proc.stdin.close()
     except BrokenPipeError:
