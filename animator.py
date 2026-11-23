@@ -462,6 +462,7 @@ def _own_music():
 
 def _blender_binary():
     candidates = [
+        os.getenv("BLENDER_BIN"),
         shutil.which("blender"),
         r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
         r"C:\Program Files\Blender Foundation\Blender\blender.exe",

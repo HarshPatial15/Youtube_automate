@@ -216,7 +216,10 @@ def build_character(character, emotion):
 
 def configure_render(output):
     scene = bpy.context.scene
-    scene.render.engine = "BLENDER_EEVEE"
+    engines = {item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items}
+    scene.render.engine = next(
+        engine for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE") if engine in engines
+    )
     scene.render.resolution_x = 700
     scene.render.resolution_y = 700
     scene.render.resolution_percentage = 100
@@ -224,7 +227,11 @@ def configure_render(output):
     scene.render.image_settings.color_mode = "RGBA"
     scene.render.film_transparent = True
     scene.render.resolution_percentage = 100
-    scene.view_settings.look = "AgX - Medium High Contrast"
+    looks = {item.identifier for item in scene.view_settings.bl_rna.properties["look"].enum_items}
+    preferred_looks = ("AgX - Medium High Contrast", "Medium High Contrast", "AgX")
+    look = next((name for name in preferred_looks if name in looks), None)
+    if look:
+        scene.view_settings.look = look
     scene.render.filepath = output
 
 
