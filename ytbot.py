@@ -65,15 +65,15 @@ def load_db():
 
 
 def save_db(db):
+    if DB_FILE.exists():  # rolling backup: losing this file = losing everything the bot learned
+        (BASE / "videos.backup.json").write_text(DB_FILE.read_text("utf-8"), "utf-8")
     DB_FILE.write_text(json.dumps(db, ensure_ascii=False, indent=2), "utf-8")
 
 
-# ---------------------------------------------------------------- YouTube auth
-def youtube():
+def _creds():
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
-    from googleapiclient.discovery import build
 
     creds = None
     if TOKEN_FILE.exists():
@@ -84,9 +84,46 @@ def youtube():
         else:
             flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET), SCOPES)
             # WSL: no browser inside Linux, so copy the printed link into your Windows browser
-            creds = flow.run_local_server(port=8080, open_browser=False)
+            creds = flow.run_local_server(port=8765, open_browser=False)
         TOKEN_FILE.write_text(creds.to_json())
-    return build("youtube", "v3", credentials=creds)
+    return creds
+
+
+def youtube():
+    from googleapiclient.discovery import build
+
+    return build("youtube", "v3", credentials=_creds())
+
+
+def fetch_retention(db):
+    """Average % of each video people actually watch (the real quality signal). Needs Analytics API."""
+    from googleapiclient.discovery import build
+
+    ids = [v["id"] for v in db]
+    start = min(v["uploaded_at"][:10] for v in db)
+    ya = build("youtubeAnalytics", "v2", credentials=_creds())
+    res = ya.reports().query(
+        ids="channel==MINE", startDate=start, endDate=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        metrics="views,averageViewDuration,averageViewPercentage,shares",
+        dimensions="video", filters="video==" + ",".join(ids), maxResults=200, sort="-views",
+    ).execute()
+    return res.get("rows", [])
+
+
+def merge_retention(db, rows):
+    by_id = {v["id"]: v for v in db}
+    for vid, _views, avg_sec, avg_pct, shares in rows:
+        if vid in by_id:
+            by_id[vid]["avg_sec"] = round(avg_sec, 1)
+            by_id[vid]["avg_pct"] = round(avg_pct, 1)
+            by_id[vid]["shares"] = int(shares)
+
+
+def compute_score(v):
+    """Views matter, but watching to the end, likes, comments and shares matter more."""
+    ret = v.get("avg_pct")
+    mult = 0.5 + min(ret, 120) / 100 if ret is not None else 1.0
+    return int(v["views"] * mult + 25 * v["likes"] + 50 * v["comments"] + 40 * v.get("shares", 0))
 
 
 # ---------------------------------------------------------------- LLM (free options)
@@ -196,17 +233,30 @@ def generate_idea(db):
     scored.sort(key=lambda v: v["score"], reverse=True)
 
     def fmt(vs):
-        return "\n".join(
-            f"- [{v.get('style')}] {v['title']} (views {v['views']}, likes {v['likes']}, comments {v['comments']})"
-            for v in vs
-        )
+        out = []
+        for v in vs:
+            ret = f", watched {v['avg_pct']:.0f}% on average" if v.get("avg_pct") is not None else ""
+            hook = f' | hook: "{v["hook"]}"' if v.get("hook") else ""
+            out.append(f"- [{v.get('style')}] {v['title']}{hook} "
+                       f"(views {v['views']}, likes {v['likes']}, comments {v['comments']}{ret})")
+        return "\n".join(out)
 
     feedback = "No performance data yet. Try a variety of styles."
     if len(scored) >= 2:
+        k = min(3, len(scored) // 2)  # never list the same video as both best and worst
+        by_style = {}
+        for v in scored:
+            by_style.setdefault(v.get("style"), []).append(v["score"])
+        best_style = max(by_style, key=lambda k: sum(by_style[k]) / len(by_style[k]))
+        if random.random() < 0.7:  # exploit what works
+            directive = (f'Use the format "{best_style}" (it performs best) but with a completely NEW topic '
+                         f"and a different hook wording.")
+        else:  # explore something new so the bot keeps discovering
+            directive = f"EXPERIMENT: use a NEW format that is not any of: {', '.join(map(str, by_style))}."
         feedback = (
-            f"BEST performing videos:\n{fmt(scored[:3])}\n\nWORST performing videos:\n{fmt(scored[-3:])}\n\n"
-            "Make more of what the best ones do (topic, hook, style, pacing). Avoid patterns of the worst. "
-            "Still make NEW jokes; never repeat an old one."
+            f"BEST performing videos:\n{fmt(scored[:k])}\n\nWORST performing videos:\n{fmt(scored[-k:])}\n\n"
+            "Copy what the best ones do (topic type, hook style, pacing, emotion). Avoid patterns of the worst. "
+            f"{directive} Never repeat an old joke."
         )
     recent = "\n".join(f"- {v['title']}" for v in db[-25:]) or "none"
     lang = "Hindi (Devanagari script)" if LANGUAGE == "hi" else "English"
@@ -401,7 +451,8 @@ def upload(path, idea, privacy):
 
     db = load_db()
     db.append({"id": vid, "title": idea["title"], "style": idea.get("style"),
-               "keywords": idea.get("keywords"), "url": url, "privacy": privacy,
+               "keywords": idea.get("keywords"), "hook": idea["lines"][0], "lang": LANGUAGE,
+               "url": url, "privacy": privacy,
                "uploaded_at": datetime.now(timezone.utc).isoformat(),
                "views": 0, "likes": 0, "comments": 0, "score": None, "age_h": 0})
     save_db(db)
@@ -438,15 +489,22 @@ def refresh_stats(show=True):
             v["views"] = int(st.get("viewCount", 0))
             v["likes"] = int(st.get("likeCount", 0))
             v["comments"] = int(st.get("commentCount", 0))
-            v["score"] = v["views"] + 25 * v["likes"] + 50 * v["comments"]
             pub = datetime.fromisoformat(it["snippet"]["publishedAt"].replace("Z", "+00:00"))
             v["age_h"] = (now - pub).total_seconds() / 3600
+    try:
+        merge_retention(db, fetch_retention(db))
+    except Exception as e:
+        print("(Retention data not available yet:", str(e)[:160], ")")
+    for v in db:
+        if "views" in v:
+            v["score"] = compute_score(v)
     save_db(db)
     if show:
-        print(f"{'score':>8} {'views':>7} {'likes':>6} {'cmts':>5}  style / title")
+        print(f"{'score':>7} {'views':>6} {'likes':>5} {'cmts':>4} {'shr':>4} {'watch%':>7}  style / title")
         for v in sorted(db, key=lambda x: x.get("score") or 0, reverse=True):
-            print(f"{v['score'] or 0:>8} {v['views']:>7} {v['likes']:>6} {v['comments']:>5}  "
-                  f"[{v.get('style')}] {v['title']}")
+            ret = f"{v['avg_pct']:.0f}%" if v.get("avg_pct") is not None else "-"
+            print(f"{v['score'] or 0:>7} {v['views']:>6} {v['likes']:>5} {v['comments']:>4} "
+                  f"{v.get('shares', 0):>4} {ret:>7}  [{v.get('style')}] {v['title']}")
 
 
 # ---------------------------------------------------------------- commands
