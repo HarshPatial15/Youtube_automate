@@ -164,7 +164,7 @@ def groq_model():
 
 def gemini_model(force_discover=False):
     m = os.getenv("GEMINI_MODEL")
-    if m:
+    if m and not force_discover:
         return m
     if not force_discover:
         return "gemini-2.5-flash"
@@ -177,6 +177,8 @@ def gemini_model(force_discover=False):
             if pref in n and "image" not in n and "tts" not in n and "live" not in n:
                 print("Using Gemini model:", n)
                 return n
+    if not names:
+        raise RuntimeError("Gemini API returned no models supporting generateContent.")
     return names[0]
 
 
@@ -189,9 +191,30 @@ def call_llm(prompt):
                 json={"contents": [{"parts": [{"text": prompt}]}],
                       "generationConfig": {"responseMimeType": "application/json", "temperature": 1.0}},
                 timeout=90)
-        r = go(gemini_model())
-        if r.status_code == 404:  # model name outdated -> find a current one
-            r = go(gemini_model(force_discover=True))
+
+        primary = gemini_model()
+        candidates = [primary]
+        for fallback in ("gemini-flash-lite-latest", "gemini-3.8-flash", "gemini-2.5-flash-lite"):
+            if fallback not in candidates:
+                candidates.append(fallback)
+
+        discovered = False
+        r = None
+        for idx, model in enumerate(candidates):
+            for attempt in range(2):
+                r = go(model)
+                if r.status_code == 404:
+                    if not discovered:
+                        discovered = True
+                        disc_model = gemini_model(force_discover=True)
+                        if disc_model not in candidates:
+                            candidates.append(disc_model)
+                    break
+                if r.status_code in (429, 503):
+                    time.sleep(2 * (idx + attempt + 1))
+                    continue
+                return _ok(r).json()["candidates"][0]["content"]["parts"][0]["text"]
+
         return _ok(r).json()["candidates"][0]["content"]["parts"][0]["text"]
     if LLM_PROVIDER == "groq":
         model = groq_model()
