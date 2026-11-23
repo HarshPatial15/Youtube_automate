@@ -34,6 +34,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+import cast as cast_model
+import shutil
+import imageio_ffmpeg
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 BASE = Path(__file__).parent
 OUT = BASE / "output"
@@ -42,9 +50,10 @@ DB_FILE = BASE / "videos.json"
 CLIENT_SECRET = BASE / "client_secret.json"
 TOKEN_FILE = BASE / "token.json"
 
-LANGUAGE = os.getenv("YT_LANGUAGE", "en")
+LANGUAGE = os.getenv("YT_LANGUAGE", "hi")
 VOICES = {"en": "en-US-GuyNeural", "hi": "hi-IN-MadhurNeural"}
 FONTS = {"en": "DejaVu Sans", "hi": "Noto Sans Devanagari"}
+CAST_NAMES = list(cast_model.CAST)
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 NICHE = os.getenv(
     "YT_NICHE",
@@ -207,6 +216,7 @@ SCHEMA = ('{"title": "max 60 chars, curiosity or funny", "description": "1-2 lin
           '"tags": ["5-8 tags"], "style": "short label of the format, e.g. pov-skit, relatable-rant, fake-facts, tiny-story", '
           '"keywords": "2-3 English words to search a vertical stock video background", '
           '"lines": ["line 1 (hook)", "..."], '
+          '"speakers": ["bobo|dadi|dada|chintu|pinky|mummy|papa, one per line"], '
           '"emotions": ["one per line, from: neutral, happy, smug, angry, shocked, sad, panic"], '
           '"emojis": ["one emoji per line that illustrates the joke beat, or empty string"]}')
 
@@ -219,10 +229,12 @@ def clean_idea(x):
     lines = [str(l).strip() for l in x["lines"] if str(l).strip()]
     n = len(lines)
     assert n >= 4 and x.get("title"), "script too short"
+    spk = (list(x.get("speakers") or []) + ["bobo"] * n)[:n]
+    spk = [s if s in CAST_NAMES else "bobo" for s in spk]
     emo = (list(x.get("emotions") or []) + ["neutral"] * n)[:n]
     emo = [e if e in EMOTION_NAMES else "neutral" for e in emo]
     emj = (list(x.get("emojis") or []) + [""] * n)[:n]
-    x.update(lines=lines, emotions=emo, emojis=[str(e).strip()[:8] for e in emj])
+    x.update(lines=lines, speakers=spk, emotions=emo, emojis=[str(e).strip()[:8] for e in emj])
     x.setdefault("description", "")
     x.setdefault("tags", [])
     return x
@@ -260,6 +272,7 @@ def generate_idea(db):
         )
     recent = "\n".join(f"- {v['title']}" for v in db[-25:]) or "none"
     lang = "Hindi (Devanagari script)" if LANGUAGE == "hi" else "English"
+    cast_text, _ = cast_model.cast_prompt()
 
     prompt = f"""You write scripts for YouTube Shorts comedy.
 Channel concept: {NICHE}
@@ -274,6 +287,14 @@ Write 3 DIFFERENT candidate scripts. Rules for each:
 - Line 1 is a HOOK that stops the scroll in 2 seconds (a bold claim, a weird situation, or a question).
 - 6 to 9 lines, 70-100 words total (under 45 seconds spoken). The LAST line is the punchline with a surprising twist.
 - Voice: a real stand-up comedian with a cartoon character called Bobo: specific small details, exaggeration, rule of three, an unexpected twist. NOT generic, NOT motivational, no cliches like "we've all been there".
+- Cast: use a funny family conversation with the cast whenever it fits.
+  Available cast:
+{cast_text}
+  Give 2 or more characters speaking roles when the scene is better as a reaction conversation.
+  speakers names must come from: bobo, dadi, dada, chintu, pinky, mummy, papa.
+- Every speaker gets a clear, natural line. Reactions can be short (for example "अरे बाप रे!" or "क्या!").
+- Add visual reaction beats: a character pauses, looks at the speaker, points, flinches, or delivers the punchline.
+- Alternate speakers quickly in the final 3 lines so the scene feels like a conversation, not a monologue.
 - Short spoken sentences (max 12 words each), easy to say out loud.
 - emotions: how Bobo's face should look on each line (the punchline is usually smug or shocked).
 - No hate, no real people, no copyrighted characters.
@@ -323,6 +344,12 @@ Return ONLY JSON: {{"scores": [numbers], "best": index_starting_at_0, "improved"
 
 # ---------------------------------------------------------------- 2. voice + video
 def sh(cmd, cwd=None):
+    if cmd and cmd[0] in ("ffmpeg", "ffprobe"):
+        if shutil.which(cmd[0]) is None:
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+            ffprobe_bin = str(Path(ffmpeg_bin).with_name(
+                "ffprobe.exe" if os.name == "nt" else "ffprobe"))
+            cmd = [ffprobe_bin if cmd[0] == "ffprobe" else ffmpeg_bin, *cmd[1:]]
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"{cmd[0]} failed:\n{r.stderr[-1500:]}")
@@ -330,9 +357,14 @@ def sh(cmd, cwd=None):
 
 
 def probe(path):
-    out = sh(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-              "-of", "default=nw=1:nk=1", str(path)])
-    return float(out.strip())
+    ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    r = subprocess.run([ffmpeg_bin, "-hide_banner", "-i", str(path)],
+                       capture_output=True, text=True)
+    match = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", r.stderr)
+    if not match:
+        raise RuntimeError(f"Could not read duration for {path}")
+    hours, minutes, seconds = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
 VOICE_STYLE = {  # (rate, pitch) per emotion = a bit of acting
@@ -342,21 +374,53 @@ VOICE_STYLE = {  # (rate, pitch) per emotion = a bit of acting
 }
 
 
-async def tts(text, voice, path, emotion="neutral"):
+async def tts(text, voice, path, emotion="neutral", speaker="bobo"):
     import edge_tts
 
     rate, pitch = VOICE_STYLE.get(emotion, VOICE_STYLE["neutral"])
-    try:
-        await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(path))
-    except Exception:  # some voices reject pitch; fall back to plain
-        await edge_tts.Communicate(text, voice, rate="+8%").save(str(path))
+    cast_info = cast_model.CAST.get(speaker, cast_model.CAST["bobo"])
+    emotion_rate = int(rate.replace("%", "").replace("+", ""))
+    emotion_pitch = int(pitch.replace("Hz", "").replace("+", "").replace("-", "-"))
+    total_rate = emotion_rate + cast_info["rate"]
+    total_pitch = emotion_pitch + cast_info["pitch"]
+    total_rate = max(-90, min(100, total_rate))
+    total_pitch = max(-50, min(50, total_pitch))
+    rate_arg = f"+{total_rate}%" if total_rate >= 0 else f"{total_rate}%"
+    pitch_arg = f"+{total_pitch}Hz" if total_pitch >= 0 else f"{total_pitch}Hz"
+
+    gender = cast_info["gender"]
+    base_voices = cast_model.VOICES.get(LANGUAGE, cast_model.VOICES["en"])[gender]
+    fallback_voice = cast_model.VOICES.get(LANGUAGE, cast_model.VOICES["en"])[gender]
+    attempts = (
+        (voice, rate_arg, pitch_arg),
+        (base_voices, rate_arg, None),
+        (fallback_voice, "+8%", None),
+    )
+    last_error = None
+    for attempt_voice, attempt_rate, attempt_pitch in attempts:
+        try:
+            communicate = edge_tts.Communicate(text, attempt_voice, rate=attempt_rate)
+            if attempt_pitch is not None:
+                communicate = edge_tts.Communicate(text, attempt_voice,
+                                                   rate=attempt_rate, pitch=attempt_pitch)
+            await communicate.save(str(path))
+            if Path(path).stat().st_size > 0:
+                return
+        except Exception as exc:
+            last_error = exc
+        await asyncio.sleep(1)
+    raise RuntimeError(f"TTS failed after 3 attempts for voice {voice}: {last_error}")
 
 
 def polish_audio(src, dst, pad):
     """Trim leading/trailing silence, then add exact comedic breathing room."""
     trim = "silenceremove=start_periods=1:start_threshold=-45dB"
     sh(["ffmpeg", "-y", "-i", str(src), "-af",
-        f"{trim},areverse,{trim},areverse,apad=pad_dur={pad}",
+        f"{trim},areverse,{trim},areverse,"
+        f"highpass=f=80,lowpass=f=12000,"
+        f"equalizer=f=3000:t=q:w=1:g=2,"
+        f"loudnorm=I=-16:TP=-1.5:LRA=7,"
+        f"apad=pad_dur={pad}",
         "-ar", "44100", "-ac", "1", str(dst)])
 
 
@@ -402,9 +466,13 @@ def make_video(idea):
     parts, durs = [], []
     n = len(idea["lines"])
     emos = idea.get("emotions") or ["neutral"] * n
+    speakers = idea.get("speakers") or ["bobo"] * n
     for i, line in enumerate(idea["lines"]):
         raw = d / f"l{i}.mp3"
-        asyncio.run(tts(line, voice, raw, emos[i] if i < len(emos) else "neutral"))
+        speaker = speakers[i] if i < len(speakers) else "bobo"
+        cast_info = cast_model.CAST.get(speaker, cast_model.CAST["bobo"])
+        line_voice = cast_model.VOICES.get(LANGUAGE, cast_model.VOICES["en"])[cast_info["gender"]]
+        asyncio.run(tts(line, line_voice, raw, emos[i] if i < len(emos) else "neutral", speaker))
         p = d / f"l{i}.wav"
         pad = 0.45 if i == n - 2 else (0.0 if i == n - 1 else 0.12)  # dramatic beat before the punchline
         polish_audio(raw, p, pad)
@@ -412,7 +480,8 @@ def make_video(idea):
         durs.append(probe(p))
     (d / "list.txt").write_text("".join(f"file '{p.name}'\n" for p in parts))
     sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
-        "-c:a", "aac", "-b:a", "192k", "narration.m4a"], cwd=d)
+        "-af", "loudnorm=I=-16:TP=-1.5:LRA=7",
+        "-ar", "44100", "-c:a", "aac", "-b:a", "192k", "narration.m4a"], cwd=d)
     total = sum(durs) + 1.0  # 1s tail for the rimshot / reaction
     if total > 59:
         print(f"Warning: video is {total:.0f}s (over 60s)")
@@ -422,7 +491,8 @@ def make_video(idea):
     import animator
 
     print("Rendering animation (about 1-2 minutes)...")
-    animator.render(d, idea, durs, total, LANGUAGE, FONTS[LANGUAGE], have_bg)
+    animator.render(d, idea, durs, total, LANGUAGE, FONTS[LANGUAGE], have_bg,
+                    visual_mode=os.getenv("YT_VISUAL_MODE", "2d"))
     print("Video ready:", d / "video.mp4")
     return d / "video.mp4"
 
@@ -451,6 +521,7 @@ def upload(path, idea, privacy):
 
     db = load_db()
     db.append({"id": vid, "title": idea["title"], "style": idea.get("style"),
+               "visual_mode": os.getenv("YT_VISUAL_MODE", "2d"),
                "keywords": idea.get("keywords"), "hook": idea["lines"][0], "lang": LANGUAGE,
                "url": url, "privacy": privacy,
                "uploaded_at": datetime.now(timezone.utc).isoformat(),
@@ -500,6 +571,20 @@ def refresh_stats(show=True):
             v["score"] = compute_score(v)
     save_db(db)
     if show:
+        eligible = [v for v in db if v.get("age_h", 0) >= 24 and v.get("views", 0) >= 50]
+        modes = {}
+        for v in eligible:
+            mode = v.get("visual_mode", "2d")
+            modes.setdefault(mode, []).append(v)
+        if len(modes) >= 2:
+            print("\nVisual-mode A/B comparison:")
+            for mode, videos in sorted(modes.items()):
+                avg_views = sum(v.get("views", 0) for v in videos) / len(videos)
+                avg_likes = sum(v.get("likes", 0) for v in videos) / len(videos)
+                retained = [v["avg_pct"] for v in videos if v.get("avg_pct") is not None]
+                avg_retention = sum(retained) / len(retained) if retained else None
+                ret_text = f"{avg_retention:.1f}%" if avg_retention is not None else "-"
+                print(f"{mode}: {len(videos)} videos | avg views {avg_views:.0f} | avg likes {avg_likes:.1f} | avg retention {ret_text}")
         print(f"{'score':>7} {'views':>6} {'likes':>5} {'cmts':>4} {'shr':>4} {'watch%':>7}  style / title")
         for v in sorted(db, key=lambda x: x.get("score") or 0, reverse=True):
             ret = f"{v['avg_pct']:.0f}%" if v.get("avg_pct") is not None else "-"
@@ -529,7 +614,10 @@ def main():
     ap.add_argument("--public", action="store_true")
     ap.add_argument("--per-day", type=int, default=3)
     ap.add_argument("--idea", help="path to an idea.json (skips the AI, no credits needed)")
+    ap.add_argument("--visual-mode", choices=["2d", "3d"], default="2d",
+                    help="2d for current animation or 3d for Blender cast sprites")
     a = ap.parse_args()
+    os.environ["YT_VISUAL_MODE"] = a.visual_mode
 
     if a.command == "auth":
         youtube()
@@ -542,12 +630,15 @@ def main():
         refresh_stats()
     elif a.command == "loop":
         gap = 86400 / max(1, min(a.per_day, 6))  # default API quota allows ~6 uploads/day
+        cycle = 0
         while True:
             try:
                 refresh_stats(show=False)
+                os.environ["YT_VISUAL_MODE"] = "3d" if cycle % 2 else "2d"
                 cmd_run(a.public)
             except Exception as e:
                 print("Cycle error:", e, file=sys.stderr)
+            cycle += 1
             print(f"Sleeping {gap / 3600:.1f}h ...")
             time.sleep(gap)
 
