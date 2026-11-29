@@ -5,6 +5,7 @@ Visuals
 - Bobo, a talking cartoon character: mouth follows the voice, blinks, looks around,
   7 emotions (neutral/happy/smug/angry/shocked/sad/panic), pop on every new line,
   grand entrance, screen-shake + arms up on the punchline, random outfit each video.
+- Cast dialogue stages both characters side-by-side, with a reaction from the listener.
 - Emoji stickers that pop in beside Bobo for each joke beat.
 - Word-by-word pop captions, spoken word highlighted.
 - Hard cuts: background colour changes + white flash on every line.
@@ -67,6 +68,9 @@ EMOTIONS = {
     "sad": dict(raise_=4, tilt=-14, idle="frown", pupil=1.15, extra="tear", asym=0),
     "panic": dict(raise_=24, tilt=-8, idle="wobble", pupil=0.6, extra="sweat", asym=0),
 }
+REACTION = {"neutral": "neutral", "happy": "happy", "smug": "shocked", "angry": "shocked",
+            "shocked": "panic", "sad": "sad", "panic": "shocked"}
+STRIP_W, STRIP_H = 1080, 760
 EMOJI_FONTS = [
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
@@ -176,8 +180,7 @@ def _draw_3d_ellipse(d, cx, cy, rx, ry, base, outline=INK, width=7, highlight=Tr
     cx, cy, rx, ry = int(cx), int(cy), int(rx), int(ry)
     dark = _blend(base, (35, 25, 45), 0.30)
     mid = _blend(base, (255, 255, 255), 0.08)
-    for i in range(ry, 0, -3):
-        yy = cy + i - ry
+    for yy in range(cy - ry, cy + ry + 1, 3):
         amount = max(0.0, min(1.0, (yy - (cy - ry)) / max(1, ry * 2)))
         color = _blend(mid, dark, amount * 0.75)
         rr = int(rx * math.sqrt(max(0.0, 1 - ((yy - cy) / max(1, ry)) ** 2)))
@@ -281,20 +284,60 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo"):
     elif extra == "tear":
         _e(d, hx - 96, hy + 28 + (t * 70) % 45, 9, 14, fill=(120, 200, 255), outline=INK, width=3)
 
-    # accessories
-    acc = "none" if look else style["acc"]
-    if "mustache" in acc:
-        _e(d, mx - 32, hy + 72, 46, 17, fill=(70, 40, 30))
-        _e(d, mx + 32, hy + 72, 46, 17, fill=(70, 40, 30))
-    if "glasses" in acc:
+    # Fixed cast looks use their designed accessories; Bobo keeps a random outfit.
+    acc = look["acc"] if look else style["acc"]
+    accessories = set(acc.split("+"))
+    hair = look["hair"] if look else (70, 40, 30)
+    if look:
+        if accessories & {"hair", "pigtails", "bun"}:
+            d.pieslice([(hx - 208) * SS, (hy - 228) * SS, (hx + 208) * SS, (hy - 50) * SS],
+                       180, 360, fill=hair, outline=INK, width=7 * SS)
+        if "bun" in accessories:
+            _e(d, hx, hy - 242, 46, 46, fill=hair, outline=INK, width=7)
+        if "pigtails" in accessories:
+            for side in (-1, 1):
+                _e(d, hx + side * 222, hy - 105, 46, 52, fill=hair, outline=INK, width=7)
+                _e(d, hx + side * 200, hy - 150, 19, 19, fill=accent, outline=INK, width=4)
+        if "spiky" in accessories:
+            points = [(hx - 183, hy - 135), (hx - 190, hy - 215), (hx - 120, hy - 175),
+                      (hx - 85, hy - 262), (hx - 20, hy - 197), (hx + 40, hy - 272),
+                      (hx + 95, hy - 190), (hx + 160, hy - 252), (hx + 186, hy - 150),
+                      (hx + 183, hy - 135)]
+            d.polygon([(x * SS, y * SS) for x, y in points], fill=hair, outline=INK, width=7 * SS)
+        if "bald_sides" in accessories:
+            for side in (-1, 1):
+                _e(d, hx + side * 205, hy - 45, 38, 52, fill=hair, outline=INK, width=6)
+        if "topi" in accessories:
+            points = [(hx - 190, hy - 148), (hx - 138, hy - 236),
+                      (hx + 138, hy - 236), (hx + 190, hy - 148)]
+            d.polygon([(x * SS, y * SS) for x, y in points],
+                      fill=(250, 250, 250), outline=INK, width=7 * SS)
+        if "bindi" in accessories:
+            _e(d, hx, hy - 112, 11, 11, fill=(210, 30, 50))
+        if "wrinkles" in accessories:
+            for offset in (190, 160):
+                d.arc([(hx - 85) * SS, (hy - offset) * SS,
+                       (hx + 85) * SS, (hy - offset + 40) * SS],
+                      200, 340, fill=(150, 105, 85), width=4 * SS)
+        for side in (-1, 1):
+            ex, ey = hx + side * 78, hy - 28
+            rz = emo["raise_"] + 8 * lvl + (10 if punch else 0) + (emo["asym"] if side == 1 else 0)
+            angle = emo["tilt"] * (1.0 - 0.5 * lvl)
+            by = ey - 85 - rz
+            _line(d, (ex - 42, by + side * angle), (ex + 42, by - side * angle), 12)
+    if "mustache" in accessories:
+        _e(d, mx - 32, hy + 72, 46, 17, fill=hair, outline=INK, width=3)
+        _e(d, mx + 32, hy + 72, 46, 17, fill=hair, outline=INK, width=3)
+    if "glasses" in accessories:
         for side in (-1, 1):
             _e(d, hx + side * 78, hy - 28, 70, 70, outline=INK, width=9)
         _line(d, (hx - 10, hy - 30), (hx + 10, hy - 30), 9)
-    if "beanie" in acc or "cap" in acc:
+    if "beanie" in accessories or "cap" in accessories:
         d.pieslice([(hx - 225) * SS, (hy - 290) * SS, (hx + 225) * SS, hy * SS],
                    180, 360, fill=accent, outline=INK, width=7 * SS)
-        if "beanie" in acc:
-            d.rounded_rectangle([(hx - 236) * SS, (hy - 175) * SS, (hx + 236) * SS, (hy - 118) * SS],
+        if "beanie" in accessories:
+            d.rounded_rectangle([(hx - 236) * SS, (hy - 175) * SS,
+                                 (hx + 236) * SS, (hy - 118) * SS],
                                 radius=26 * SS, fill=tuple(min(255, c + 30) for c in accent),
                                 outline=INK, width=7 * SS)
             _e(d, hx, hy - 292, 32, 32, fill=(255, 255, 255), outline=INK, width=6)
@@ -302,55 +345,9 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo"):
             d.polygon([((hx - 30) * SS, (hy - 150) * SS), ((hx + 265) * SS, (hy - 128) * SS),
                        ((hx + 250) * SS, (hy - 98) * SS), ((hx - 30) * SS, (hy - 120) * SS)],
                       fill=tuple(max(0, c - 40) for c in accent), outline=INK, width=6 * SS)
-    if acc == "none":
-        for off in (-35, 0, 35):
-            _line(d, (hx + off, hy - 208), (hx + off * 1.9, hy - 262 + abs(off) * 0.2), 9)
-
-    # Fixed cast appearances override the random Bobo accessories.
-    cast_info = cast_model.CAST.get(speaker)
-    look = cast_info.get("look") if cast_info else None
-    if look:
-        skin = look["skin"]
-        outfit = look["outfit"]
-        hair = look["hair"]
-        acc = look["acc"]
-        d.rounded_rectangle([(hx - 150) * SS, (hy + 390) * SS, (hx + 150) * SS, (hy + 610) * SS],
-                            radius=55 * SS, fill=_blend(outfit, (255, 255, 255), 0.12),
-                            outline=INK, width=7 * SS)
-        d.rounded_rectangle([(hx - 118) * SS, (hy + 410) * SS, (hx - 20) * SS, (hy + 570) * SS],
-                            radius=18 * SS, fill=_blend(outfit, (20, 15, 30), 0.12))
-        d.rounded_rectangle([(hx + 20) * SS, (hy + 410) * SS, (hx + 118) * SS, (hy + 570) * SS],
-                            radius=18 * SS, fill=_blend(outfit, (20, 15, 30), 0.12))
-        d.rounded_rectangle([(hx - 230) * SS, (hy - 205) * SS, (hx - 205) * SS, (hy + 115) * SS],
-                            radius=16 * SS, fill=hair)
-        d.rounded_rectangle([(hx + 205) * SS, (hy - 205) * SS, (hx + 230) * SS, (hy + 115) * SS],
-                            radius=16 * SS, fill=hair)
-        if "bun" in acc:
-            _e(d, hx + 205, hy - 205, 58, 58, fill=hair, outline=INK, width=7)
-        if "spiky" in acc:
-            for off in (-130, -65, 0, 65, 130):
-                d.polygon([((hx + off) * SS, (hy - 205) * SS),
-                           ((hx + off - 34) * SS, (hy - 330) * SS),
-                           ((hx + off + 34) * SS, (hy - 205) * SS)],
-                          fill=hair, outline=INK, width=6 * SS)
-        if "pigtails" in acc:
-            for side in (-1, 1):
-                _e(d, hx + side * 220, hy - 145, 58, 58, fill=hair, outline=INK, width=7)
-                d.line([(hx + side * 220) * SS, (hy - 95) * SS,
-                        (hx + side * 235) * SS, (hy - 20) * SS],
-                       fill=look.get("accent", (255, 70, 110)), width=18 * SS)
-        if "bindi" in acc:
-            _e(d, hx, hy - 145, 9, 9, fill=(230, 40, 70))
-        if "glasses" in acc:
-            for side in (-1, 1):
-                _e(d, hx + side * 78, hy - 28, 68, 68, outline=INK, width=9)
-            _line(d, (hx - 10, hy - 30), (hx + 10, hy - 30), 9)
-        if "mustache" in acc:
-            _e(d, hx - 32, hy + 72, 46, 17, fill=hair)
-            _e(d, hx + 32, hy + 72, 46, 17, fill=hair)
-        if "wrinkles" in acc:
-            _line(d, (hx - 150, hy - 75), (hx - 105, hy - 60), 5, fill=(150, 100, 90))
-            _line(d, (hx + 105, hy - 60), (hx + 150, hy - 75), 5, fill=(150, 100, 90))
+    if "none" in accessories:
+        for offset in (-35, 0, 35):
+            _line(d, (hx + offset, hy - 208), (hx + offset * 1.9, hy - 262 + abs(offset) * 0.2), 9)
     return img.reduce(SS)
 
 
@@ -422,6 +419,77 @@ def compose(base, t, dt_line, sticker, dt_sticker, punch_dt, companion=None, spe
         y = max(8, min(CH - st.height - 8, 18))
         canvas.alpha_composite(st, (x, y))
     return canvas
+
+
+def _blit(dst, src, x, y):
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(dst.width, x + src.width), min(dst.height, y + src.height)
+    if x1 > x0 and y1 > y0:
+        dst.alpha_composite(src.crop((x0 - x, y0 - y, x1 - x, y1 - y)), (x0, y0))
+
+
+def _label(draw, text, cx, y, size):
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size)
+    except OSError:
+        font = ImageFont.load_default()
+    box = draw.textbbox((0, 0), text, font=font)
+    width, padding = box[2] - box[0], 16
+    x = cx - width // 2
+    draw.rounded_rectangle((x - padding, y - 8, x + width + padding, y + box[3] + 10),
+                           radius=20, fill=(255, 255, 255, 235), outline=INK, width=5)
+    draw.text((x, y), text, font=font, fill=INK)
+
+
+def compose_scene(items, t, dt_line, sticker, punch_dt):
+    """Render one or two characters in a transparent 1080x760 scene strip."""
+    strip = Image.new("RGBA", (STRIP_W, STRIP_H), (0, 0, 0, 0))
+    if len(items) == 1:
+        item = items[0]
+        size = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["size"]
+        canvas = compose(item["img"], t, dt_line, sticker, dt_line, punch_dt,
+                         speaker=item["speaker"], cast_size=size, motion=item["motion"])
+        strip.alpha_composite(canvas.resize((760, 760), Image.BILINEAR),
+                              ((STRIP_W - 760) // 2, 0))
+        return strip
+
+    positions = (285, 795)
+    draw = ImageDraw.Draw(strip)
+    active_x = positions[0]
+    for index in sorted(range(len(items)), key=lambda i: items[i]["speaking"]):
+        item = items[index]
+        elapsed = t - 0.14 * index
+        if elapsed < 0:
+            continue
+        size = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["size"]
+        pop = 1.0 + (0.10 * math.exp(-10 * dt_line) if item["speaking"] else 0.0)
+        entrance = max(0.05, ease_out_back(elapsed / 0.45)) if elapsed < 0.45 else 1.0
+        sprite, bob = _pose_sprite(
+            item["img"], t, item["motion"], index * 2.2,
+            max(40, int(540 * size * pop * entrance)),
+        )
+        x = positions[index] - sprite.width // 2
+        y = STRIP_H - 52 - sprite.height + bob
+        if 0 <= punch_dt < 0.5:
+            x += int(random.uniform(-9, 9) * (1 - punch_dt / 0.5))
+            y += int(random.uniform(-7, 7) * (1 - punch_dt / 0.5))
+        _blit(strip, sprite, x, y)
+        if item["speaking"]:
+            active_x = positions[index]
+
+    for index, item in enumerate(items):
+        if t - 0.14 * index >= 0.3:
+            label = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["label"].upper()
+            _label(draw, label, positions[index], STRIP_H - 46, 34)
+    if sticker is not None and dt_line >= 0:
+        scale = max(0.05, ease_out_back(dt_line / 0.28)) * (1 + 0.04 * math.sin(t * 8))
+        sticker = sticker.resize(
+            (max(1, int(sticker.width * scale)), max(1, int(sticker.height * scale))),
+            Image.BILINEAR,
+        )
+        sticker = sticker.rotate(9 * math.sin(t * 5), expand=True, resample=Image.BILINEAR)
+        _blit(strip, sticker, int(active_x + 120 - sticker.width // 2), 14)
+    return strip
 
 
 # ------------------------------------------------------------------ captions + cuts + progress
@@ -566,30 +634,36 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     emojis = (list(idea.get("emojis") or []) + [""] * n)[:n]
     stickers = [emoji_image(e, size=135) if e else None for e in emojis]
 
-    speakers = idea.get("speakers") or ["bobo"] * n
-
-    def other_speaker(index):
-        for candidate in range(index + 1, n):
-            if speakers[candidate] != speakers[index]:
-                return speakers[candidate]
-        for candidate in range(index - 1, -1, -1):
-            if speakers[candidate] != speakers[index]:
-                return speakers[candidate]
-        return "bobo"
+    speakers = (list(idea.get("speakers") or []) + ["bobo"] * n)[:n]
+    speakers = [speaker if speaker in cast_model.CAST else "bobo" for speaker in speakers]
+    slot_order = list(dict.fromkeys(speakers))[:2]
+    if len(slot_order) == 1 and slot_order[0] != "bobo":
+        slot_order.append("bobo")
+    speakers = [speaker if speaker in slot_order else slot_order[-1] for speaker in speakers]
 
     sprite_cache = {}
     if visual_mode == "3d":
         sprite_keys = set()
-        for i, speaker in enumerate(speakers):
-            if speaker != "bobo":
-                sprite_keys.add((speaker, emotions[i]))
-            companion_speaker = other_speaker(i)
-            if companion_speaker != "bobo":
-                sprite_keys.add((companion_speaker, "neutral"))
+        for i, active_speaker in enumerate(speakers):
+            if active_speaker != "bobo":
+                sprite_keys.add((active_speaker, emotions[i]))
+            listener_emotion = "happy" if i == n - 1 else REACTION.get(emotions[i], "neutral")
+            for listener in slot_order:
+                if listener != "bobo" and listener != active_speaker:
+                    sprite_keys.add((listener, listener_emotion))
         for speaker, emotion in sprite_keys:
             closed, talking = get_3d_sprite(speaker, emotion)
             sprite_cache[(speaker, emotion, False)] = closed
             sprite_cache[(speaker, emotion, True)] = talking
+    available_sprites = list(sprite_cache.values())
+    if available_sprites and all(sprite is not None for sprite in available_sprites):
+        idea["visual_mode_used"] = "3d"
+    elif any(sprite is not None for sprite in available_sprites):
+        idea["visual_mode_used"] = "mixed"
+    else:
+        idea["visual_mode_used"] = "2d"
+    print("Cast on screen:", ", ".join(cast_model.CAST[key]["label"] for key in slot_order),
+          "| visuals:", idea["visual_mode_used"])
 
     (d / "captions.ass").write_text(build_captions(idea["lines"], durs, starts, total, lang, font), "utf-8")
     levels = audio_levels(d / "narration.m4a", d)
@@ -629,10 +703,10 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
         bg_filter = f"hue=h='4*t+20*({cuts})',setsar=1"
 
     inputs = [*bg_in, "-i", "narration.m4a",
-              "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{CH}x{CH}", "-r", str(FPS), "-i", "-",
+              "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{STRIP_W}x{STRIP_H}", "-r", str(FPS), "-i", "-",
               *music_in, "-i", "sfx.wav"]
-    fc = (f"[0:v]{bg_filter}[bg];[2:v]format=rgba,scale=760:760[ch];"
-          f"[bg][ch]overlay=x=(W-w)/2:y=760:shortest=1[v1];"
+    fc = (f"[0:v]{bg_filter}[bg];[2:v]format=rgba[ch];"
+          f"[bg][ch]overlay=x=0:y=760:shortest=1[v1];"
           f"[v1]ass=captions.ass,format=yuv420p[v];"
           f"[1:a]asplit=2[voice][side];"
           f"[3:a]volume=0.045[m0];[m0][side]sidechaincompress=threshold=0.025:ratio=12:attack=10:release=260[md];"
@@ -650,6 +724,7 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     n_frames = int(total * FPS) + 1
     last_start = starts[-1]
     li = 0
+    idle_cache = {}
     try:
         for i in range(n_frames):
             t = i / FPS
@@ -658,22 +733,25 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
             lvl = levels[i] if i < len(levels) else 0.0
             punch = t >= last_start
             speaker = speakers[li]
-            sprite = sprite_cache.get((speaker, emotions[li], lvl > 0.12))
-            if sprite is not None:
-                base = sprite
-            else:
-                base = draw_char(t, lvl, style, EMOTIONS[emotions[li]], punch, speaker)
-            companion_speaker = other_speaker(li)
-            companion = None
-            if companion_speaker != speaker:
-                companion = sprite_cache.get((companion_speaker, "neutral", False))
-                if companion is None:
-                    companion = draw_char(t + 0.15, 0.08, style, EMOTIONS["happy"], False,
-                                          companion_speaker)
-            frame = compose(base, t, t - starts[li], stickers[li], t - starts[li],
-                            (t - last_start) if punch else -1, companion, speaker,
-                            cast_model.CAST.get(speaker, cast_model.CAST["bobo"])["size"], lvl,
-                            companion_speaker)
+            items = []
+            for key in slot_order:
+                if key == speaker:
+                    sprite = sprite_cache.get((key, emotions[li], lvl > 0.12))
+                    image = sprite if sprite is not None else draw_char(
+                        t, lvl, style, EMOTIONS[emotions[li]], punch, key)
+                    items.append(dict(img=image, speaker=key, speaking=True, motion=lvl))
+                    continue
+                reaction = "happy" if punch else REACTION.get(emotions[li], "neutral")
+                sprite = sprite_cache.get((key, reaction, False))
+                if sprite is None:
+                    cache_key = (key, reaction, punch)
+                    if i % 3 == 0 or cache_key not in idle_cache:
+                        idle_cache[cache_key] = draw_char(
+                            t + 0.15, 0.0, style, EMOTIONS[reaction], punch, key)
+                    sprite = idle_cache[cache_key]
+                items.append(dict(img=sprite, speaker=key, speaking=False, motion=0.12))
+            frame = compose_scene(items, t, t - starts[li], stickers[li],
+                                  (t - last_start) if punch else -1)
             proc.stdin.write(frame.tobytes())
         proc.stdin.close()
     except BrokenPipeError:

@@ -16,6 +16,9 @@ Environment variables:
   GROQ_API_KEY        key from console.groq.com (free)      [for groq]
   ANTHROPIC_API_KEY   only if LLM_PROVIDER=claude
   YT_LANGUAGE         en or hi    (default en)
+  YT_FORMAT          pov or cast (default pov)
+  YT_CAST            optional comma-separated character allowlist for generated scripts
+  YT_VISUAL_MODE     2d or 3d    (default 2d)
   YT_NICHE            your content idea / character (see default below)
   PEXELS_API_KEY      (optional)  free stock footage backgrounds; otherwise colored backgrounds
   CLAUDE_MODEL        (optional)  default claude-sonnet-5-5
@@ -51,9 +54,18 @@ CLIENT_SECRET = BASE / "client_secret.json"
 TOKEN_FILE = BASE / "token.json"
 
 LANGUAGE = os.getenv("YT_LANGUAGE", "hi")
+FORMAT = os.getenv("YT_FORMAT", "pov").strip().lower()
 VOICES = {"en": "en-US-GuyNeural", "hi": "hi-IN-MadhurNeural"}
 FONTS = {"en": "DejaVu Sans", "hi": "Noto Sans Devanagari"}
 CAST_NAMES = list(cast_model.CAST)
+CAST_ALLOWED = [k.strip() for k in os.getenv("YT_CAST", "").split(",") if k.strip()]
+if FORMAT not in {"pov", "cast"}:
+    raise ValueError("YT_FORMAT must be either 'pov' or 'cast'.")
+unknown_cast = set(CAST_ALLOWED) - set(CAST_NAMES)
+if unknown_cast:
+    raise ValueError(f"Unknown YT_CAST character(s): {', '.join(sorted(unknown_cast))}")
+if FORMAT == "cast" and len(CAST_ALLOWED or CAST_NAMES) < 2:
+    raise ValueError("YT_FORMAT=cast requires at least two available characters.")
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 NICHE = os.getenv(
     "YT_NICHE",
@@ -252,8 +264,15 @@ def clean_idea(x):
     lines = [str(l).strip() for l in x["lines"] if str(l).strip()]
     n = len(lines)
     assert n >= 4 and x.get("title"), "script too short"
+    available = CAST_ALLOWED or CAST_NAMES
+    allowed = set(available)
+    fallback = "bobo" if "bobo" in allowed else available[0]
     spk = (list(x.get("speakers") or []) + ["bobo"] * n)[:n]
-    spk = [s if s in CAST_NAMES else "bobo" for s in spk]
+    spk = [s if isinstance(s, str) and s in allowed else fallback for s in spk]
+    keep = list(dict.fromkeys(spk))[:2]
+    spk = [s if s in keep else keep[-1] for s in spk]
+    if FORMAT == "cast" and len(keep) != 2:
+        raise ValueError("Cast-format scripts must use two distinct characters.")
     emo = (list(x.get("emotions") or []) + ["neutral"] * n)[:n]
     emo = [e if e in EMOTION_NAMES else "neutral" for e in emo]
     emj = (list(x.get("emojis") or []) + [""] * n)[:n]
@@ -296,9 +315,25 @@ def generate_idea(db):
         )
     recent = "\n".join(f"- {v['title']}" for v in db[-25:]) or "none"
     lang = "Hindi (Devanagari script)" if LANGUAGE == "hi" else "English"
+    cast_text, _ = cast_model.cast_prompt(CAST_ALLOWED)
+    if FORMAT == "cast":
+        format_rules = (
+            "- Write a funny conversation between exactly two characters from this cast:\n"
+            f"{cast_text}\n"
+            "- Give them distinct personalities; have them react to each other, not deliver monologues.\n"
+            "- Escalate one believable everyday Indian situation and end with a specific punchline."
+        )
+        speaker_rule = '- Use only the two chosen character keys in "speakers"; alternate naturally.'
+    else:
+        format_rules = (
+            "- Write a concise POV skit about one relatable everyday problem, with clear escalation and a sharp punchline.\n"
+            "- Keep Bobo as narrator; use at most one familiar supporting character only when the premise benefits."
+        )
+        speaker_rule = '- Use "bobo" for nearly every line; use no more than two speaker names.'
     prompt = f"""You write scripts for YouTube Shorts comedy.
 Channel concept: {NICHE}
 Language of narration: {lang}
+Format: {FORMAT}
 
 {feedback}
 
@@ -306,17 +341,14 @@ Recent titles (do not repeat):
 {recent}
 
 Write 3 DIFFERENT candidate scripts. Rules for each:
-- Follow the channel's proven concise POV-skits: a relatable everyday situation, a clear escalation, and one sharp punchline.
-- Keep Bobo as the narrator; use at most one familiar supporting cast member, and only if the premise needs them.
-- Do not force family roleplay, extra speakers, strange character pairings, talking objects, or random surreal twists.
-- Use an existing cast character only when that specific role naturally makes the joke funnier; never invent names or personalities.
+{format_rules}
 - Line 1 is a concrete, instantly understandable hook that creates a funny problem in under 2 seconds.
 - Use 6 to 8 short lines and 40-65 spoken words total (roughly 15-30 seconds). No setup padding.
 - Every line must escalate the same situation; remove filler and generic reactions.
 - The final line must flip the audience's expectation with a clear, specific punchline or callback.
 - Use natural spoken Hindi, not translated phrasing or random wordplay.
 - Voice: a sharp stand-up comedian, with specific details and escalating exaggeration. No generic motivation or cliches.
-- Use "bobo" for nearly every line; never use more than two speaker names in one script.
+{speaker_rule}
 - Short spoken sentences (max 12 words each), easy to say out loud.
 - emotions: the active speaker's face on each line (save the strongest reaction for the punchline).
 - No hate, no real people, no copyrighted characters.
@@ -343,11 +375,16 @@ Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
         return cands[0]
 
     # comedy editor: pick the funniest and sharpen it
+    judge_rule = (
+        "Reject scripts where the two characters sound alike or fail to react to each other."
+        if FORMAT == "cast" else
+        "Reject forced dialogue, more than two speakers, filler, weak endings, and unclear setups."
+    )
     judge = f"""You are a ruthless comedy editor for YouTube Shorts. Here are {len(cands)} candidate scripts:
 {json.dumps(cands, ensure_ascii=False)}
 
 Score each 1-10 for: hook clarity, relatability, originality, escalation, punchline surprise, and natural Hindi delivery.
-Reject forced cast dialogue, more than two speakers, filler, weak endings, and unclear setups. Pick the best one, then rewrite it
+{judge_rule} Pick the best one, then rewrite it
 to be funnier without changing its premise: sharper hook, tighter lines (max 10 words each), stronger twist.
 Keep the same JSON fields and the same number of emotions/emojis as lines.
 Return ONLY JSON: {{"scores": [numbers], "best": index_starting_at_0, "improved": {SCHEMA}}}"""
@@ -544,7 +581,8 @@ def upload(path, idea, privacy):
 
     db = load_db()
     db.append({"id": vid, "title": idea["title"], "style": idea.get("style"),
-               "visual_mode": os.getenv("YT_VISUAL_MODE", "2d"),
+               "format": FORMAT,
+               "visual_mode": idea.get("visual_mode_used", os.getenv("YT_VISUAL_MODE", "2d")),
                "keywords": idea.get("keywords"), "hook": idea["lines"][0], "lang": LANGUAGE,
                "url": url, "privacy": privacy,
                "uploaded_at": datetime.now(timezone.utc).isoformat(),
@@ -595,6 +633,18 @@ def refresh_stats(show=True):
     save_db(db)
     if show:
         eligible = [v for v in db if v.get("age_h", 0) >= 24 and v.get("views", 0) >= 50]
+        formats = {}
+        for v in eligible:
+            script_format = v.get("format", "pov")
+            formats.setdefault(script_format, []).append(v)
+        if len(formats) >= 2:
+            print("\nScript-format comparison (videos at least 24h old, 50+ views):")
+            for script_format, videos in sorted(formats.items()):
+                avg_views = sum(v.get("views", 0) for v in videos) / len(videos)
+                retained = [v["avg_pct"] for v in videos if v.get("avg_pct") is not None]
+                avg_retention = sum(retained) / len(retained) if retained else None
+                ret_text = f"{avg_retention:.1f}%" if avg_retention is not None else "-"
+                print(f"{script_format}: {len(videos)} videos | avg views {avg_views:.0f} | avg retention {ret_text}")
         modes = {}
         for v in eligible:
             mode = v.get("visual_mode", "2d")
@@ -608,11 +658,13 @@ def refresh_stats(show=True):
                 avg_retention = sum(retained) / len(retained) if retained else None
                 ret_text = f"{avg_retention:.1f}%" if avg_retention is not None else "-"
                 print(f"{mode}: {len(videos)} videos | avg views {avg_views:.0f} | avg likes {avg_likes:.1f} | avg retention {ret_text}")
-        print(f"{'score':>7} {'views':>6} {'likes':>5} {'cmts':>4} {'shr':>4} {'watch%':>7}  style / title")
+        print(f"{'score':>7} {'views':>6} {'likes':>5} {'cmts':>4} {'shr':>4} "
+              f"{'watch%':>7} {'format':>6}  style / title")
         for v in sorted(db, key=lambda x: x.get("score") or 0, reverse=True):
             ret = f"{v['avg_pct']:.0f}%" if v.get("avg_pct") is not None else "-"
             print(f"{v['score'] or 0:>7} {v['views']:>6} {v['likes']:>5} {v['comments']:>4} "
-                  f"{v.get('shares', 0):>4} {ret:>7}  [{v.get('style')}] {v['title']}")
+                  f"{v.get('shares', 0):>4} {ret:>7} {v.get('format', 'pov'):>6}  "
+                  f"[{v.get('style')}] {v['title']}")
 
 
 # ---------------------------------------------------------------- commands
@@ -627,6 +679,7 @@ def cmd_make(idea_file=None):
 
 
 def cmd_run(public, idea_file=None):
+    _creds()
     idea, path = cmd_make(idea_file)
     upload(path, idea, "public" if public else "private")
 
@@ -661,6 +714,10 @@ def main():
                 cmd_run(a.public)
             except Exception as e:
                 print("Cycle error:", e, file=sys.stderr)
+                if "invalid_grant" in str(e) or type(e).__name__ == "RefreshError":
+                    print("YouTube login expired. Run 'python ytbot.py auth' again, then restart the loop.",
+                          file=sys.stderr)
+                    break
             cycle += 1
             print(f"Sleeping {gap / 3600:.1f}h ...")
             time.sleep(gap)
