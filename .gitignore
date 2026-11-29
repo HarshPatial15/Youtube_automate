@@ -1,5 +1,6 @@
 # Virtual environments & caches
 venv/
+/cache/
 __pycache__/
 *.pyc
 *.pyo

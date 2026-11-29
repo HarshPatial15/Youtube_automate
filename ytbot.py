@@ -18,7 +18,7 @@ Environment variables:
   YT_LANGUAGE         en or hi    (default en)
   YT_FORMAT          pov or cast (default pov)
   YT_CAST            optional comma-separated character allowlist for generated scripts
-  YT_VISUAL_MODE     2d or 3d    (default 2d)
+  YT_VISUAL_MODE     2d or 3d (Blender sprites for supported cast; Bobo/Dadi stay 2d)
   YT_NICHE            your content idea / character (see default below)
   PEXELS_API_KEY      (optional)  free stock footage backgrounds; otherwise colored backgrounds
   CLAUDE_MODEL        (optional)  default claude-sonnet-5-5
@@ -691,7 +691,7 @@ def main():
     ap.add_argument("--per-day", type=int, default=3)
     ap.add_argument("--idea", help="path to an idea.json (skips the AI, no credits needed)")
     ap.add_argument("--visual-mode", choices=["2d", "3d"], default="2d",
-                    help="2d for current animation or 3d for Blender cast sprites")
+                    help="3d uses Blender sprites for supported cast; Bobo and Dadi stay animated 2d")
     a = ap.parse_args()
     os.environ["YT_VISUAL_MODE"] = a.visual_mode
 

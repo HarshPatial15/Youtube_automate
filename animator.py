@@ -70,6 +70,7 @@ EMOTIONS = {
 }
 REACTION = {"neutral": "neutral", "happy": "happy", "smug": "shocked", "angry": "shocked",
             "shocked": "panic", "sad": "sad", "panic": "shocked"}
+TWO_D_CAST = {"bobo", "dadi"}
 STRIP_W, STRIP_H = 1080, 760
 EMOJI_FONTS = [
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
@@ -557,9 +558,17 @@ def _blender_binary():
     candidates = [
         os.getenv("BLENDER_BIN"),
         shutil.which("blender"),
-        r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender\blender.exe",
     ]
+    if os.name == "nt":
+        candidates.extend((
+            r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
+            r"C:\Program Files\Blender Foundation\Blender\blender.exe",
+        ))
+    else:
+        candidates.extend((
+            "/mnt/c/Program Files/Blender Foundation/Blender 5.3/blender.exe",
+            "/mnt/c/Program Files/Blender Foundation/Blender/blender.exe",
+        ))
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
             return candidate
@@ -645,18 +654,19 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     if visual_mode == "3d":
         sprite_keys = set()
         for i, active_speaker in enumerate(speakers):
-            if active_speaker != "bobo":
+            if active_speaker not in TWO_D_CAST:
                 sprite_keys.add((active_speaker, emotions[i]))
             listener_emotion = "happy" if i == n - 1 else REACTION.get(emotions[i], "neutral")
             for listener in slot_order:
-                if listener != "bobo" and listener != active_speaker:
+                if listener not in TWO_D_CAST and listener != active_speaker:
                     sprite_keys.add((listener, listener_emotion))
         for speaker, emotion in sprite_keys:
             closed, talking = get_3d_sprite(speaker, emotion)
             sprite_cache[(speaker, emotion, False)] = closed
             sprite_cache[(speaker, emotion, True)] = talking
     available_sprites = list(sprite_cache.values())
-    if available_sprites and all(sprite is not None for sprite in available_sprites):
+    has_2d_cast = bool(set(slot_order) & TWO_D_CAST)
+    if available_sprites and all(sprite is not None for sprite in available_sprites) and not has_2d_cast:
         idea["visual_mode_used"] = "3d"
     elif any(sprite is not None for sprite in available_sprites):
         idea["visual_mode_used"] = "mixed"
