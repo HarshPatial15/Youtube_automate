@@ -48,6 +48,13 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 BASE = Path(__file__).parent
+_env_file = BASE / ".env"
+if _env_file.is_file():
+    for _line in _env_file.read_text("utf-8").splitlines():
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 OUT = BASE / "output"
 OUT.mkdir(exist_ok=True)
 DB_FILE = BASE / "videos.json"
