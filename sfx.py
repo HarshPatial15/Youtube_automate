@@ -89,17 +89,45 @@ def rimshot():
 
 
 def sting():
-    """Eerie suspense hit for horror/twist endings."""
-    t = _t(1.1)
-    dissonant = np.sin(2 * np.pi * 155.56 * t) + 0.8 * np.sin(2 * np.pi * 164.81 * t) + 0.5 * np.sin(2 * np.pi * 233.08 * t)
-    return _norm((dissonant * np.exp(-t * 2.8)) + _put_return(t))
+    """Eerie suspense hit for horror/twist endings (warm sub-boom + dissonant chime)."""
+    t = _t(1.4)
+    boom = np.sin(2 * np.pi * np.cumsum(110 * np.exp(-t * 10) + 36) / SR) * np.exp(-t * 3.5)
+    chime = (np.sin(2 * np.pi * 311.13 * t) + 0.7 * np.sin(2 * np.pi * 329.63 * t)) * np.exp(-t * 2.5) * 0.45
+    return _norm(boom + chime, peak=0.8)
 
 
-def _put_return(t):
-    return np.sin(2 * np.pi * np.cumsum(95 * np.exp(-t * 14) + 38) / SR) * np.exp(-t * 6) * 0.9
+def horror_riser(dur=1.2):
+    """Creepy low tension swell leading into a horror twist."""
+    t = _t(dur)
+    env = (t / dur) ** 1.8 * np.exp(-np.maximum(0, t - dur * 0.85) * 12)
+    f = 65 + 95 * (t / dur) ** 1.5
+    drone = np.sin(2 * np.pi * np.cumsum(f) / SR) + 0.5 * np.sin(2 * np.pi * np.cumsum(f * 1.414) / SR)
+    tremolo = 0.65 + 0.35 * np.sin(2 * np.pi * 7.5 * t)
+    return _norm(drone * env * tremolo, peak=0.7)
 
 
-SFX = {"pop": pop, "whoosh": whoosh, "boing": boing, "ding": ding, "rimshot": rimshot, "sting": sting}
+def funny_boink():
+    """Playful cartoon spring-boink + pop for comedy punchlines."""
+    t = _t(0.65)
+    f = 180 + 320 * np.exp(-t * 6) * (1 + 0.5 * np.sin(2 * np.pi * 14 * t))
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    return _norm((np.sin(ph) + 0.25 * np.sin(2 * ph)) * np.exp(-t * 4.5), peak=0.75)
+
+
+def warm_chord():
+    """Soft emotional chime chord for heartwarming/sad turns."""
+    t = _t(1.5)
+    notes = (261.63, 329.63, 392.00, 493.88)  # Cmaj7 warm pad
+    sig = sum(np.sin(2 * np.pi * f * t) for f in notes) / len(notes)
+    env = (1 - np.exp(-t * 8)) * np.exp(-t * 2.0)
+    return _norm(sig * env, peak=0.7)
+
+
+SFX = {
+    "pop": pop, "whoosh": whoosh, "boing": boing, "ding": ding,
+    "rimshot": rimshot, "sting": sting, "horror_riser": horror_riser,
+    "funny_boink": funny_boink, "warm_chord": warm_chord,
+}
 
 
 def sfx_track(path, total, events):

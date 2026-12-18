@@ -715,14 +715,25 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
                                    "mustache", "glasses+mustache", "cap+mustache"])}
 
     # ---- audio: music + sound effects
-    events = [(0.0, "pop", 0.20)]
+    events = [(0.0, "pop", 0.18)]
     for i in range(1, n):
         events.append((max(0, starts[i] - 0.12), "whoosh", 0.12))
     for i in range(n):
         if stickers[i] is not None:
-            events.append((starts[i] + 0.05, "pop", 0.18))
-    end_sfx = "sting" if genre == "horror" else ("ding" if genre == "sad" else random.choice(["rimshot", "rimshot", "boing", "ding"]))
-    events.append((speech_end + 0.02, end_sfx, 0.30 if genre == "horror" else 0.28))
+            events.append((starts[i] + 0.05, "pop", 0.16))
+        if genre == "comedy" and 0 < i < n - 1 and emotions[i] in ("shocked", "panic"):
+            events.append((starts[i] + 0.02, "funny_boink", 0.16))
+    if genre == "horror":
+        if n >= 2:
+            events.append((max(0, starts[-1] - 0.9), "horror_riser", 0.30))
+        events.append((speech_end + 0.02, "sting", 0.38))
+    elif genre == "sad":
+        if n >= 2:
+            events.append((max(0, starts[-1] - 0.3), "warm_chord", 0.28))
+        events.append((speech_end + 0.02, "ding", 0.22))
+    else:
+        end_sfx = random.choice(["rimshot", "funny_boink", "boing"])
+        events.append((speech_end + 0.02, end_sfx, 0.30))
     sfx.sfx_track(d / "sfx.wav", total, events)
     own = _own_music()
     if own:
@@ -752,7 +763,7 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
           f"[v1]ass=captions.ass,format=yuv420p[v];"
           f"[1:a]asplit=2[voice][side];"
           f"[3:a]volume=0.045[m0];[m0][side]sidechaincompress=threshold=0.025:ratio=12:attack=10:release=260[md];"
-          f"[4:a]volume=0.14[sx];"
+          f"[4:a]volume=0.18[sx];"
           f"[voice][md][sx]amix=inputs=3:duration=longest:normalize=0,"
           f"lowpass=f=9500,loudnorm=I=-16:TP=-1.5:LRA=7,alimiter=limit=0.88,aresample=48000[a]")
     ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()

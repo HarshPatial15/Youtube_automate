@@ -443,10 +443,10 @@ def generate_idea(db):
     cast_text, _ = cast_model.cast_prompt(CAST_ALLOWED)
     if active_format == "cast":
         format_rules = (
-            "- Write a funny conversation between exactly two characters from this cast:\n"
+            "- Write a realistic, natural conversation between exactly two characters from this cast:\n"
             f"{cast_text}\n"
-            "- Give them distinct personalities; have them react to each other, not deliver monologues.\n"
-            "- Escalate one believable everyday Indian situation and end with a specific punchline."
+            "- Make it sound like two real people talking: include short natural reactions/interruptions (e.g. 'अरे रुको!', 'क्या?!', 'सच में?') and direct replies to what the other just said—never monologues.\n"
+            "- Escalate one believable everyday Indian situation and end with a specific twist/punchline."
         )
         speaker_rule = '- Use only the two chosen character keys in "speakers"; alternate naturally.'
     else:
@@ -690,7 +690,14 @@ def make_video(idea):
         line_voice = cast_model.VOICES.get(LANGUAGE, cast_model.VOICES["en"])[cast_info["gender"]]
         asyncio.run(tts(line, line_voice, raw, emos[i] if i < len(emos) else "neutral", speaker, genre))
         p = d / f"l{i}.wav"
-        pad = 0.35 if i == n - 2 else (0.0 if i == n - 1 else 0.08)  # snappy pacing + dramatic beat before punchline
+        if i == n - 1:
+            pad = 0.0
+        elif i == n - 2:
+            pad = 0.40  # dramatic beat before the twist/punchline
+        elif len(line.split()) <= 5 or line.startswith(("अरे", "क्या", "नहीं", "हाँ", "सुनो", "रुको", "Wait", "What")):
+            pad = 0.03  # snappy conversational reply
+        else:
+            pad = 0.07
         polish_audio(raw, p, pad)
         parts.append(p)
         durs.append(probe(p))
