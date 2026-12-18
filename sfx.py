@@ -14,7 +14,7 @@ def _t(dur):
     return np.arange(int(dur * SR)) / SR
 
 
-def _norm(x, peak=0.9):
+def _norm(x, peak=0.75):
     m = np.max(np.abs(x)) or 1.0
     return (x / m * peak).astype(np.float32)
 
@@ -22,7 +22,7 @@ def _norm(x, peak=0.9):
 # ------------------------------------------------------------ effects
 def pop():
     t = _t(0.14)
-    f = 750 * np.exp(-t * 30) + 160
+    f = 520 * np.exp(-t * 28) + 140
     return _norm(np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t * 28))
 
 
@@ -44,7 +44,7 @@ def boing():
 
 def ding():
     t = _t(1.0)
-    return _norm((np.sin(2 * np.pi * 1318 * t) + 0.5 * np.sin(2 * np.pi * 1976 * t)) * np.exp(-t * 5))
+    return _norm((np.sin(2 * np.pi * 659.25 * t) + 0.4 * np.sin(2 * np.pi * 987.77 * t)) * np.exp(-t * 4.5))
 
 
 def _kick(dur=0.28):
@@ -61,12 +61,14 @@ def _snare(dur=0.22):
 
 def _hat(dur=0.07):
     t = _t(dur)
-    return np.diff(np.random.randn(len(t) + 1)) * np.exp(-t * 75)
+    raw = np.convolve(np.diff(np.random.randn(len(t) + 1)), np.ones(4) / 4, "same")
+    return raw * np.exp(-t * 75)
 
 
 def _crash(dur=0.8):
     t = _t(dur)
-    return np.diff(np.random.randn(len(t) + 1)) * np.exp(-t * 5)
+    raw = np.convolve(np.diff(np.random.randn(len(t) + 1)), np.ones(5) / 5, "same")
+    return raw * np.exp(-t * 5)
 
 
 def _put(buf, sample, at, gain=1.0):

@@ -497,6 +497,7 @@ Write 3 DIFFERENT candidate scripts. Rules for each:
 - The final line must flip the audience's expectation with a clear, specific twist/punchline or callback to Line 1 (so viewers rewatch).
 - In "description", ask a fun A-vs-B or relatable question that sparks comments (e.g. "आपके साथ भी ऐसा हुआ है? कमेंट में बताओ!").
 - Use natural spoken Hindi, not translated phrasing or random wordplay.
+- Emotional arc: give the story real human/family feelings (excitement -> tension/worry -> surprise/heart/twist), using varied "emotions" across lines (never flat "neutral" on every line).
 - Voice: {voice_role}, with specific details and escalating tension. No generic motivation or cliches.
 {speaker_rule}
 - Short spoken sentences (max 12 words each), easy to say out loud.
@@ -625,13 +626,15 @@ async def tts(text, voice, path, emotion="neutral", speaker="bobo", genre="comed
 
 
 def polish_audio(src, dst, pad):
-    """Trim leading/trailing silence, then add exact comedic breathing room."""
+    """Trim silence, warm up voice (tame harsh 3.5-6.5kHz sibilance), and add comedic/story breathing room."""
     trim = "silenceremove=start_periods=1:start_threshold=-45dB"
     sh(["ffmpeg", "-y", "-i", str(src), "-af",
         f"{trim},areverse,{trim},areverse,"
-        f"highpass=f=80,lowpass=f=12000,"
-        f"equalizer=f=3000:t=q:w=1:g=2,"
-        f"loudnorm=I=-16:TP=-1.5:LRA=7,"
+        f"highpass=f=90,lowpass=f=8500,"
+        f"equalizer=f=220:t=q:w=1.2:g=1.5,"
+        f"equalizer=f=3500:t=q:w=1.2:g=-2.5,"
+        f"equalizer=f=6500:t=q:w=1.5:g=-3.0,"
+        f"dynaudnorm=f=150:g=11:p=0.9,"
         f"apad=pad_dur={pad}",
         "-ar", "44100", "-ac", "1", str(dst)])
 
@@ -693,7 +696,6 @@ def make_video(idea):
         durs.append(probe(p))
     (d / "list.txt").write_text("".join(f"file '{p.name}'\n" for p in parts))
     sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
-        "-af", "loudnorm=I=-16:TP=-1.5:LRA=7",
         "-ar", "44100", "-c:a", "aac", "-b:a", "192k", "narration.m4a"], cwd=d)
     total = sum(durs) + 0.85  # tight tail for rimshot + subscribe badge before loop
     if total > 59:
@@ -721,15 +723,15 @@ def upload(path, idea, privacy, crosspost_fb=True):
     genre = idea.get("genre", "comedy")
     if LANGUAGE == "hi":
         cta_map = {
-            "horror": ("अगली डरावनी कहानी के लिए Subscribe करो! 🔔", ["horror", "horrorstory", "hindistory", "suspense", "bhoot", "bobomate"], "#horror #horrorstory #suspense #hindistory #bobomate"),
-            "sad": ("दिल छू लेने वाली कहानियों के लिए Subscribe करो! 🔔", ["emotional", "hearttouching", "hindistory", "family", "bobomate"], "#emotional #hearttouching #hindistory #family #bobomate"),
-            "comedy": ("रोज़ ऐसी कॉमेडी के लिए Subscribe करो! 🔔", ["hindicomedy", "desicomedy", "indianfamily", "relatable", "bobomate"], "#hindicomedy #desicomedy #relatable #funny #comedy #bobomate"),
+            "horror": ("पसंद आया तो ❤️ Like करो और अगली डरावनी कहानी के लिए Subscribe करो! 🔔", ["horror", "horrorstory", "hindistory", "suspense", "bhoot", "bobomate"], "#horror #horrorstory #suspense #hindistory #bobomate"),
+            "sad": ("दिल को छुआ तो ❤️ Like और Subscribe ज़रूर करो! 🔔", ["emotional", "hearttouching", "hindistory", "family", "bobomate"], "#emotional #hearttouching #hindistory #family #bobomate"),
+            "comedy": ("मज़ा आया तो ❤️ Like करो और रोज़ कॉमेडी के लिए Subscribe करो! 🔔", ["hindicomedy", "desicomedy", "indianfamily", "relatable", "bobomate"], "#hindicomedy #desicomedy #relatable #funny #comedy #bobomate"),
         }
     else:
         cta_map = {
-            "horror": ("Subscribe for more scary stories! 🔔", ["horror", "scary", "suspense", "bobomate"], "#horror #scary #suspense #shorts #bobomate"),
-            "sad": ("Subscribe for more heartfelt stories! 🔔", ["emotional", "storytime", "family", "bobomate"], "#emotional #story #family #shorts #bobomate"),
-            "comedy": ("Subscribe for daily comedy! 🔔", ["relatable", "skit", "bobomate"], "#funny #comedy #relatable #skit"),
+            "horror": ("Hit ❤️ Like & Subscribe for more scary stories! 🔔", ["horror", "scary", "suspense", "bobomate"], "#horror #scary #suspense #shorts #bobomate"),
+            "sad": ("Hit ❤️ Like & Subscribe for more heartfelt stories! 🔔", ["emotional", "storytime", "family", "bobomate"], "#emotional #story #family #shorts #bobomate"),
+            "comedy": ("Hit ❤️ Like & Subscribe for daily comedy! 🔔", ["relatable", "skit", "bobomate"], "#funny #comedy #relatable #skit"),
         }
     sub_cta, extra_tags, hashtags = cta_map.get(genre, cta_map["comedy"])
     desc = f"#Shorts\n{idea.get('description', '').strip()}\n\n{sub_cta}\n{hashtags}"

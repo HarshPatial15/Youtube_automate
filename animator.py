@@ -540,9 +540,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     # subscribe CTA pill during the final punchline + tail
     cta_start = max(0.0, total - 1.9)
     cta_map = {
-        "horror": ("SUBSCRIBE FOR MORE SCARY TALES 🔔", "अगली डरावनी कहानी के लिए SUBSCRIBE 🔔"),
-        "sad": ("SUBSCRIBE FOR MORE STORIES 🔔", "दिल छू लेने वाली कहानियों के लिए SUBSCRIBE 🔔"),
-        "comedy": ("SUBSCRIBE FOR MORE 🔔", "रोज़ कॉमेडी के लिए SUBSCRIBE 🔔"),
+        "horror": ("❤️ LIKE & SUBSCRIBE FOR SCARY TALES 🔔", "पसंद आए तो ❤️ LIKE + SUBSCRIBE 🔔"),
+        "sad": ("❤️ LIKE & SUBSCRIBE FOR MORE STORIES 🔔", "दिल छुआ तो ❤️ LIKE + SUBSCRIBE 🔔"),
+        "comedy": ("❤️ LIKE & SUBSCRIBE FOR MORE 🔔", "❤️ LIKE + SUBSCRIBE 🔔"),
     }
     cta_en, cta_hi = cta_map.get(genre, cta_map["comedy"])
     cta_text = cta_en if lang == "en" else cta_hi
@@ -752,9 +752,9 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
           f"[v1]ass=captions.ass,format=yuv420p[v];"
           f"[1:a]asplit=2[voice][side];"
           f"[3:a]volume=0.045[m0];[m0][side]sidechaincompress=threshold=0.025:ratio=12:attack=10:release=260[md];"
-          f"[4:a]volume=0.20[sx];"
+          f"[4:a]volume=0.14[sx];"
           f"[voice][md][sx]amix=inputs=3:duration=longest:normalize=0,"
-          f"loudnorm=I=-16:TP=-1.5:LRA=7,alimiter=limit=0.92,aresample=48000[a]")
+          f"lowpass=f=9500,loudnorm=I=-16:TP=-1.5:LRA=7,alimiter=limit=0.88,aresample=48000[a]")
     ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [ffmpeg_bin, "-y", *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
            "-t", f"{total:.2f}", "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
@@ -783,7 +783,8 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
                         t, lvl, style, EMOTIONS[emotions[li]], punch, key)
                     items.append(dict(img=image, speaker=key, speaking=True, motion=lvl))
                     continue
-                reaction = "happy" if punch else REACTION.get(emotions[li], "neutral")
+                punch_react = "panic" if genre == "horror" else "happy"
+                reaction = punch_react if punch else REACTION.get(emotions[li], "neutral")
                 sprite = sprite_cache.get((key, reaction, False))
                 if sprite is None:
                     cache_key = (key, reaction, punch)
