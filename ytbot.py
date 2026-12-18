@@ -38,6 +38,7 @@ from pathlib import Path
 
 import requests
 import cast as cast_model
+import fb
 import shutil
 import imageio_ffmpeg
 
@@ -703,7 +704,7 @@ def make_video(idea):
 
 
 # ---------------------------------------------------------------- 3. upload + share
-def upload(path, idea, privacy):
+def upload(path, idea, privacy, crosspost_fb=True):
     from googleapiclient.http import MediaFileUpload
 
     yt = youtube()
@@ -738,15 +739,26 @@ def upload(path, idea, privacy):
     vid = resp["id"]
     url = f"https://youtube.com/shorts/{vid}"
 
+    fb_id, fb_url = None, None
+    if privacy == "public" and crosspost_fb and fb.is_enabled():
+        try:
+            fb_id, fb_url = fb.upload_reel(path, idea, lang=LANGUAGE)
+        except Exception as e:
+            print("Facebook Reels upload failed (YouTube upload succeeded):", e, file=sys.stderr)
+
     db = load_db()
     used_format = idea.get("format") or (FORMAT if FORMAT != "auto" else "pov")
-    db.append({"id": vid, "title": idea["title"], "style": idea.get("style"),
-               "format": used_format, "genre": genre,
-               "visual_mode": idea.get("visual_mode_used", os.getenv("YT_VISUAL_MODE", "2d")),
-               "keywords": idea.get("keywords"), "hook": idea["lines"][0], "lang": LANGUAGE,
-               "url": url, "privacy": privacy,
-               "uploaded_at": datetime.now(timezone.utc).isoformat(),
-               "views": 0, "likes": 0, "comments": 0, "score": None, "age_h": 0})
+    entry = {"id": vid, "title": idea["title"], "style": idea.get("style"),
+             "format": used_format, "genre": genre,
+             "visual_mode": idea.get("visual_mode_used", os.getenv("YT_VISUAL_MODE", "2d")),
+             "keywords": idea.get("keywords"), "hook": idea["lines"][0], "lang": LANGUAGE,
+             "url": url, "privacy": privacy,
+             "uploaded_at": datetime.now(timezone.utc).isoformat(),
+             "views": 0, "likes": 0, "comments": 0, "score": None, "age_h": 0}
+    if fb_id:
+        entry["fb_id"] = fb_id
+        entry["fb_url"] = fb_url
+    db.append(entry)
     save_db(db)
     print("Uploaded:", url, f"({privacy})")
     share_telegram(idea["title"], url, privacy)
@@ -844,18 +856,19 @@ def cmd_make(idea_file=None):
     return idea, make_video(idea)
 
 
-def cmd_run(public, idea_file=None):
+def cmd_run(public, idea_file=None, crosspost_fb=True):
     _creds()
     idea, path = cmd_make(idea_file)
-    upload(path, idea, "public" if public else "private")
+    upload(path, idea, "public" if public else "private", crosspost_fb=crosspost_fb)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["auth", "make", "run", "stats", "loop"])
+    ap.add_argument("command", choices=["auth", "fb-check", "make", "run", "stats", "loop"])
     ap.add_argument("--public", action="store_true")
     ap.add_argument("--per-day", type=int, default=3)
     ap.add_argument("--idea", help="path to an idea.json (skips the AI, no credits needed)")
+    ap.add_argument("--no-fb", action="store_true", help="skip Facebook Reels cross-posting")
     ap.add_argument("--visual-mode", choices=["2d", "3d"], default="2d",
                     help="3d uses Blender sprites for supported cast; Bobo and Dadi stay animated 2d")
     a = ap.parse_args()
@@ -864,10 +877,12 @@ def main():
     if a.command == "auth":
         youtube()
         print("Logged in. token.json saved.")
+    elif a.command == "fb-check":
+        fb.check_auth()
     elif a.command == "make":
         cmd_make(a.idea)
     elif a.command == "run":
-        cmd_run(a.public, a.idea)
+        cmd_run(a.public, a.idea, crosspost_fb=not a.no_fb)
     elif a.command == "stats":
         refresh_stats()
     elif a.command == "loop":
@@ -877,7 +892,7 @@ def main():
             try:
                 refresh_stats(show=False)
                 os.environ["YT_VISUAL_MODE"] = pick_visual_mode(load_db(), cycle)
-                cmd_run(a.public)
+                cmd_run(a.public, crosspost_fb=not a.no_fb)
             except Exception as e:
                 print("Cycle error:", e, file=sys.stderr)
                 if "invalid_grant" in str(e) or type(e).__name__ == "RefreshError":
