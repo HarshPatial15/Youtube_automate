@@ -494,7 +494,7 @@ def compose_scene(items, t, dt_line, sticker, punch_dt):
 
 
 # ------------------------------------------------------------------ captions + cuts + progress
-def build_captions(lines, durs, starts, total, lang, font):
+def build_captions(lines, durs, starts, total, lang, font, title=None):
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -522,6 +522,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ev.append(f"Dialogue: 4,{tm(st)},{tm(st + 0.22)},Default,,0,0,0,,"
                   f"{{\\an7\\pos(0,0)\\p1\\bord0\\shad0\\1c&HFFFFFF&\\alpha&H60&\\fad(0,200)}}"
                   f"m 0 0 l 1080 0 1080 1920 0 1920{{\\p0}}")
+
+    # top hook banner in first ~2.5s to stop scrollers even on mute
+    if title:
+        hook_txt = title.replace("#Shorts", "").replace("#shorts", "").replace("{", "(").replace("}", ")").strip()
+        if len(hook_txt) > 44:
+            hook_txt = hook_txt[:41].rstrip() + "..."
+        hook_end = min(2.6, max(1.2, total * 0.35))
+        ev.append(f"Dialogue: 3,{tm(0)},{tm(hook_end)},Default,,0,0,0,,"
+                  f"{{\\an5\\pos(540,210)\\fs58\\1c&H00D5FF&\\3c&H000000&\\bord8\\shad2"
+                  f"\\fscx85\\fscy85\\t(0,120,\\fscx100\\fscy100)\\fad(0,220)}}{hook_txt}")
+
+    # subscribe CTA pill during the final punchline + tail
+    cta_start = max(0.0, total - 1.9)
+    cta_text = "SUBSCRIBE FOR MORE 🔔" if lang == "en" else "रोज़ कॉमेडी के लिए SUBSCRIBE 🔔"
+    ev.append(f"Dialogue: 3,{tm(cta_start)},{tm(total)},Default,,0,0,0,,"
+              f"{{\\an5\\pos(540,1590)\\fs52\\1c&H00FFFFFF&\\3c&H001E1EE6&\\4c&H80000000&\\bord10\\shad2"
+              f"\\fscx80\\fscy80\\t(0,140,\\fscx105\\fscy105)\\t(140,240,\\fscx100\\fscy100)}}{cta_text}")
 
     for line, dur, t in zip(lines, durs, starts):
         text = line.replace("{", "(").replace("}", ")").replace("\n", " ")
@@ -675,7 +692,9 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     print("Cast on screen:", ", ".join(cast_model.CAST[key]["label"] for key in slot_order),
           "| visuals:", idea["visual_mode_used"])
 
-    (d / "captions.ass").write_text(build_captions(idea["lines"], durs, starts, total, lang, font), "utf-8")
+    (d / "captions.ass").write_text(
+        build_captions(idea["lines"], durs, starts, total, lang, font, title=idea.get("title")), "utf-8"
+    )
     levels = audio_levels(d / "narration.m4a", d)
 
     body, shade, accent = random.choice(PALETTES)

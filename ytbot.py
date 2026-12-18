@@ -54,18 +54,18 @@ CLIENT_SECRET = BASE / "client_secret.json"
 TOKEN_FILE = BASE / "token.json"
 
 LANGUAGE = os.getenv("YT_LANGUAGE", "hi")
-FORMAT = os.getenv("YT_FORMAT", "pov").strip().lower()
+FORMAT = os.getenv("YT_FORMAT", "auto").strip().lower()
 VOICES = {"en": "en-US-GuyNeural", "hi": "hi-IN-MadhurNeural"}
 FONTS = {"en": "DejaVu Sans", "hi": "Noto Sans Devanagari"}
 CAST_NAMES = list(cast_model.CAST)
 CAST_ALLOWED = [k.strip() for k in os.getenv("YT_CAST", "").split(",") if k.strip()]
-if FORMAT not in {"pov", "cast"}:
-    raise ValueError("YT_FORMAT must be either 'pov' or 'cast'.")
+if FORMAT not in {"pov", "cast", "auto"}:
+    raise ValueError("YT_FORMAT must be 'pov', 'cast', or 'auto'.")
 unknown_cast = set(CAST_ALLOWED) - set(CAST_NAMES)
 if unknown_cast:
     raise ValueError(f"Unknown YT_CAST character(s): {', '.join(sorted(unknown_cast))}")
-if FORMAT == "cast" and len(CAST_ALLOWED or CAST_NAMES) < 2:
-    raise ValueError("YT_FORMAT=cast requires at least two available characters.")
+if FORMAT in {"cast", "auto"} and len(CAST_ALLOWED or CAST_NAMES) < 2:
+    raise ValueError("YT_FORMAT=cast/auto requires at least two available characters.")
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 NICHE = os.getenv(
     "YT_NICHE",
@@ -141,10 +141,86 @@ def merge_retention(db, rows):
 
 
 def compute_score(v):
-    """Views matter, but watching to the end, likes, comments and shares matter more."""
+    """Views matter, but watching to the end (or looping), likes, comments and shares matter more."""
     ret = v.get("avg_pct")
-    mult = 0.5 + min(ret, 120) / 100 if ret is not None else 1.0
+    mult = 0.5 + min(ret, 180) / 100 if ret is not None else 1.0
     return int(v["views"] * mult + 25 * v["likes"] + 50 * v["comments"] + 40 * v.get("shares", 0))
+
+
+def _eb_best(groups, prior, weight=2):
+    return max(groups, key=lambda k: (sum(groups[k]) + weight * prior) / (len(groups[k]) + weight))
+
+
+def analyze_performance(db):
+    """Learn winning format, style, visual_mode, pacing, and weak patterns from past videos."""
+    scored = [v for v in db if v.get("score") is not None and v.get("age_h", 0) >= 24]
+    if len(scored) < 4:
+        scored = [v for v in db if v.get("score") is not None]
+    scored.sort(key=lambda v: v["score"], reverse=True)
+    if not scored:
+        return {
+            "scored": [], "best_style": "pov-skit", "avoid_styles": [],
+            "best_format": "cast", "best_visual_mode": "2d",
+            "top_avg_sec": None, "top_avg_ret": None,
+        }
+
+    prior = sum(v["score"] for v in scored) / len(scored)
+    by_style, style_ret = {}, {}
+    by_format, by_mode = {}, {}
+    for v in scored:
+        st = v.get("style") or "pov-skit"
+        by_style.setdefault(st, []).append(v["score"])
+        if v.get("avg_pct") is not None:
+            style_ret.setdefault(st, []).append(v["avg_pct"])
+        fmt_key = v.get("format") or "pov"
+        if fmt_key in {"pov", "cast"}:
+            by_format.setdefault(fmt_key, []).append(v["score"])
+        mode = v.get("visual_mode")
+        if mode in {"2d", "3d"}:
+            by_mode.setdefault(mode, []).append(v["score"])
+
+    best_style = _eb_best(by_style, prior)
+    avoid_styles = [
+        st for st, sc in by_style.items()
+        if st != best_style and (
+            (sum(sc) / len(sc) < prior * 0.65)
+            or (st in style_ret and sum(style_ret[st]) / len(style_ret[st]) < 50)
+        )
+    ]
+    best_format = _eb_best(by_format, prior) if by_format else "cast"
+    best_visual_mode = _eb_best(by_mode, prior) if by_mode else "2d"
+
+    top_n = scored[:max(1, len(scored) // 4)]
+    top_secs = [v["avg_sec"] for v in top_n if v.get("avg_sec") is not None]
+    top_rets = [v["avg_pct"] for v in top_n if v.get("avg_pct") is not None]
+    return {
+        "scored": scored,
+        "best_style": best_style,
+        "avoid_styles": avoid_styles,
+        "best_format": best_format,
+        "best_visual_mode": best_visual_mode,
+        "top_avg_sec": round(sum(top_secs) / len(top_secs), 1) if top_secs else None,
+        "top_avg_ret": round(sum(top_rets) / len(top_rets), 1) if top_rets else None,
+    }
+
+
+def resolve_format(db, explore_rate=0.2):
+    """Pick 'cast' or 'pov': respects explicit YT_FORMAT, or learns from past videos when 'auto'."""
+    if FORMAT in {"pov", "cast"}:
+        return FORMAT
+    insights = analyze_performance(db)
+    best = insights["best_format"]
+    if len(insights["scored"]) >= 6 and random.random() < explore_rate:
+        return "pov" if best == "cast" else "cast"
+    return best
+
+
+def pick_visual_mode(db, cycle):
+    """Exploit the higher-scoring visual mode 75% of the time, explore the other 25%."""
+    insights = analyze_performance(db)
+    best = insights["best_visual_mode"]
+    other = "3d" if best == "2d" else "2d"
+    return other if cycle % 4 == 3 else best
 
 
 # ---------------------------------------------------------------- LLM (free options)
@@ -260,7 +336,8 @@ def _parse(text):
     return json.loads(re.search(r"\{.*\}", text, re.S).group(0))
 
 
-def clean_idea(x):
+def clean_idea(x, active_format=None):
+    fmt = active_format or x.get("format") or (FORMAT if FORMAT != "auto" else "pov")
     lines = [str(l).strip() for l in x["lines"] if str(l).strip()]
     n = len(lines)
     assert n >= 4 and x.get("title"), "script too short"
@@ -271,52 +348,64 @@ def clean_idea(x):
     spk = [s if isinstance(s, str) and s in allowed else fallback for s in spk]
     keep = list(dict.fromkeys(spk))[:2]
     spk = [s if s in keep else keep[-1] for s in spk]
-    if FORMAT == "cast" and len(keep) != 2:
+    if fmt == "cast" and len(keep) != 2:
         raise ValueError("Cast-format scripts must use two distinct characters.")
     emo = (list(x.get("emotions") or []) + ["neutral"] * n)[:n]
     emo = [e if e in EMOTION_NAMES else "neutral" for e in emo]
     emj = (list(x.get("emojis") or []) + [""] * n)[:n]
-    x.update(lines=lines, speakers=spk, emotions=emo, emojis=[str(e).strip()[:8] for e in emj])
+    x.update(lines=lines, speakers=spk, emotions=emo, emojis=[str(e).strip()[:8] for e in emj], format=fmt)
     x.setdefault("description", "")
     x.setdefault("tags", [])
     return x
 
 
 def generate_idea(db):
-    scored = [v for v in db if v.get("score") is not None and v.get("age_h", 0) >= 24]
-    scored.sort(key=lambda v: v["score"], reverse=True)
+    insights = analyze_performance(db)
+    scored = insights["scored"]
+    active_format = resolve_format(db)
 
     def fmt(vs):
         out = []
         for v in vs:
-            ret = f", watched {v['avg_pct']:.0f}% on average" if v.get("avg_pct") is not None else ""
+            ret = f", watched {v['avg_pct']:.0f}%" if v.get("avg_pct") is not None else ""
+            shr = f", shares {v['shares']}" if v.get("shares") else ""
+            vfmt = v.get("format") or "pov"
             hook = f' | hook: "{v["hook"]}"' if v.get("hook") else ""
-            out.append(f"- [{v.get('style')}] {v['title']}{hook} "
-                       f"(views {v['views']}, likes {v['likes']}, comments {v['comments']}{ret})")
+            out.append(f"- [{vfmt}/{v.get('style')}] {v['title']}{hook} "
+                       f"(views {v['views']}, likes {v['likes']}, comments {v['comments']}{shr}{ret})")
         return "\n".join(out)
 
     feedback = "Use a concise, relatable POV skit with one clear everyday problem."
     if len(scored) >= 2:
-        k = min(3, len(scored) // 2)  # never list the same video as both best and worst
-        by_style = {}
-        for v in scored:
-            by_style.setdefault(v.get("style"), []).append(v["score"])
-        prior = sum(v["score"] for v in scored) / len(scored)
-        best_style = max(
-            by_style,
-            key=lambda style: (sum(by_style[style]) + 2 * prior) / (len(by_style[style]) + 2),
+        k_best = min(5, len(scored) // 2)
+        k_worst = min(4, len(scored) - k_best)
+        best_style = insights["best_style"]
+        avoid_note = (
+            f" AVOID styles {', '.join(insights['avoid_styles'])} (low retention/views)."
+            if insights["avoid_styles"] else ""
         )
-        directive = (f'Use the format "{best_style}" because it is the strongest repeatable performer; '
-                     "choose a completely NEW situation and hook.")
+        pacing_note = (
+            f" Top videos average {insights['top_avg_ret']:.0f}% retention — keep lines ultra-tight (5-7 lines, 35-55 words) so viewers rewatch/loop."
+            if insights["top_avg_ret"] is not None else ""
+        )
+        lang_note = (
+            " Always write the title and hook in natural Hindi/Hinglish (Devanagari), NEVER English-only titles."
+            if LANGUAGE == "hi" else ""
+        )
+        directive = (
+            f'Use the style "{best_style}" because it is the strongest repeatable performer; '
+            "choose a completely NEW situation and hook."
+        )
         feedback = (
-            f"BEST performing videos:\n{fmt(scored[:k])}\n\nWORST performing videos:\n{fmt(scored[-k:])}\n\n"
-            "Copy what the best ones do (topic type, hook style, pacing, emotion). Avoid patterns of the worst. "
-            f"{directive} Never repeat an old joke."
+            f"BEST performing past videos (learn their hooks, family/everyday themes, and punchiness):\n{fmt(scored[:k_best])}\n\n"
+            f"WORST performing past videos (avoid these weak patterns):\n{fmt(scored[-k_worst:])}\n\n"
+            "Copy what the best ones do (relatable Indian household/everyday conflict, instant 1.5s hook, sharp twist). "
+            f"{directive}{avoid_note}{pacing_note}{lang_note} Never repeat an old joke."
         )
     recent = "\n".join(f"- {v['title']}" for v in db[-25:]) or "none"
     lang = "Hindi (Devanagari script)" if LANGUAGE == "hi" else "English"
     cast_text, _ = cast_model.cast_prompt(CAST_ALLOWED)
-    if FORMAT == "cast":
+    if active_format == "cast":
         format_rules = (
             "- Write a funny conversation between exactly two characters from this cast:\n"
             f"{cast_text}\n"
@@ -333,7 +422,7 @@ def generate_idea(db):
     prompt = f"""You write scripts for YouTube Shorts comedy.
 Channel concept: {NICHE}
 Language of narration: {lang}
-Format: {FORMAT}
+Format: {active_format}
 
 {feedback}
 
@@ -343,9 +432,10 @@ Recent titles (do not repeat):
 Write 3 DIFFERENT candidate scripts. Rules for each:
 {format_rules}
 - Line 1 is a concrete, instantly understandable hook that creates a funny problem in under 2 seconds.
-- Use 6 to 8 short lines and 40-65 spoken words total (roughly 15-30 seconds). No setup padding.
+- Use 5 to 7 short lines and 35-55 spoken words total (roughly 13-22 seconds) for maximum retention and looping. No setup padding.
 - Every line must escalate the same situation; remove filler and generic reactions.
-- The final line must flip the audience's expectation with a clear, specific punchline or callback.
+- The final line must flip the audience's expectation with a clear, specific punchline or callback to Line 1 (so viewers rewatch).
+- In "description", ask a fun A-vs-B or relatable question that sparks comments (e.g. "आपके घर में भी ऐसा होता है? कमेंट में बताओ!").
 - Use natural spoken Hindi, not translated phrasing or random wordplay.
 - Voice: a sharp stand-up comedian, with specific details and escalating exaggeration. No generic motivation or cliches.
 {speaker_rule}
@@ -360,7 +450,7 @@ Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
         try:
             for x in _parse(call_llm(prompt))["ideas"]:
                 try:
-                    cands.append(clean_idea(x))
+                    cands.append(clean_idea(x, active_format))
                 except Exception:
                     pass
             if cands:
@@ -377,7 +467,7 @@ Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
     # comedy editor: pick the funniest and sharpen it
     judge_rule = (
         "Reject scripts where the two characters sound alike or fail to react to each other."
-        if FORMAT == "cast" else
+        if active_format == "cast" else
         "Reject forced dialogue, more than two speakers, filler, weak endings, and unclear setups."
     )
     judge = f"""You are a ruthless comedy editor for YouTube Shorts. Here are {len(cands)} candidate scripts:
@@ -393,7 +483,7 @@ Return ONLY JSON: {{"scores": [numbers], "best": index_starting_at_0, "improved"
         best = cands[int(j["best"])]
         print("Comedy editor scores:", j.get("scores"))
         try:
-            best = clean_idea(j["improved"])
+            best = clean_idea(j["improved"], active_format)
         except Exception:
             pass
         return best
@@ -534,7 +624,7 @@ def make_video(idea):
         line_voice = cast_model.VOICES.get(LANGUAGE, cast_model.VOICES["en"])[cast_info["gender"]]
         asyncio.run(tts(line, line_voice, raw, emos[i] if i < len(emos) else "neutral", speaker))
         p = d / f"l{i}.wav"
-        pad = 0.45 if i == n - 2 else (0.0 if i == n - 1 else 0.12)  # dramatic beat before the punchline
+        pad = 0.35 if i == n - 2 else (0.0 if i == n - 1 else 0.08)  # snappy pacing + dramatic beat before punchline
         polish_audio(raw, p, pad)
         parts.append(p)
         durs.append(probe(p))
@@ -542,7 +632,7 @@ def make_video(idea):
     sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
         "-af", "loudnorm=I=-16:TP=-1.5:LRA=7",
         "-ar", "44100", "-c:a", "aac", "-b:a", "192k", "narration.m4a"], cwd=d)
-    total = sum(durs) + 1.0  # 1s tail for the rimshot / reaction
+    total = sum(durs) + 0.85  # tight tail for rimshot + subscribe badge before loop
     if total > 59:
         print(f"Warning: video is {total:.0f}s (over 60s)")
 
@@ -565,10 +655,13 @@ def upload(path, idea, privacy):
     title = idea["title"][:90]
     if "#shorts" not in title.lower():
         title += " #Shorts"
-    desc = "#Shorts\n" + idea.get("description", "") + "\n\n#funny #comedy"
+    sub_cta = "रोज़ ऐसी कॉमेडी के लिए Subscribe करो! 🔔" if LANGUAGE == "hi" else "Subscribe for daily comedy! 🔔"
+    extra_tags = ["hindicomedy", "desicomedy", "indianfamily", "relatable", "bobomate"] if LANGUAGE == "hi" else ["relatable", "skit", "bobomate"]
+    hashtags = "#hindicomedy #desicomedy #relatable #funny #comedy #bobomate" if LANGUAGE == "hi" else "#funny #comedy #relatable #skit"
+    desc = f"#Shorts\n{idea.get('description', '').strip()}\n\n{sub_cta}\n{hashtags}"
     body = {
         "snippet": {"title": title, "description": desc,
-                    "tags": list(dict.fromkeys(["shorts", *idea.get("tags", [])])), "categoryId": "23"},
+                    "tags": list(dict.fromkeys(["shorts", *extra_tags, *idea.get("tags", [])])), "categoryId": "23"},
         "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
     }
     media = MediaFileUpload(str(path), chunksize=-1, resumable=True, mimetype="video/mp4")
@@ -580,8 +673,9 @@ def upload(path, idea, privacy):
     url = f"https://youtube.com/shorts/{vid}"
 
     db = load_db()
+    used_format = idea.get("format") or (FORMAT if FORMAT != "auto" else "pov")
     db.append({"id": vid, "title": idea["title"], "style": idea.get("style"),
-               "format": FORMAT,
+               "format": used_format,
                "visual_mode": idea.get("visual_mode_used", os.getenv("YT_VISUAL_MODE", "2d")),
                "keywords": idea.get("keywords"), "hook": idea["lines"][0], "lang": LANGUAGE,
                "url": url, "privacy": privacy,
@@ -658,6 +752,12 @@ def refresh_stats(show=True):
                 avg_retention = sum(retained) / len(retained) if retained else None
                 ret_text = f"{avg_retention:.1f}%" if avg_retention is not None else "-"
                 print(f"{mode}: {len(videos)} videos | avg views {avg_views:.0f} | avg likes {avg_likes:.1f} | avg retention {ret_text}")
+        insights = analyze_performance(db)
+        if insights["scored"]:
+            ret_info = f" | top-25% avg retention {insights['top_avg_ret']}%" if insights["top_avg_ret"] is not None else ""
+            avoid_info = f" | avoiding {', '.join(insights['avoid_styles'])}" if insights["avoid_styles"] else ""
+            print(f"\nLearned from past videos: format={insights['best_format']} | style={insights['best_style']} "
+                  f"| visual={insights['best_visual_mode']}{ret_info}{avoid_info}")
         print(f"{'score':>7} {'views':>6} {'likes':>5} {'cmts':>4} {'shr':>4} "
               f"{'watch%':>7} {'format':>6}  style / title")
         for v in sorted(db, key=lambda x: x.get("score") or 0, reverse=True):
@@ -710,7 +810,7 @@ def main():
         while True:
             try:
                 refresh_stats(show=False)
-                os.environ["YT_VISUAL_MODE"] = "3d" if cycle % 2 else "2d"
+                os.environ["YT_VISUAL_MODE"] = pick_visual_mode(load_db(), cycle)
                 cmd_run(a.public)
             except Exception as e:
                 print("Cycle error:", e, file=sys.stderr)
