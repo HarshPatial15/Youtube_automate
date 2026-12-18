@@ -56,6 +56,14 @@ def check_auth():
     page_id, token = _config()
     if not (page_id and token):
         raise RuntimeError("Set FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN environment variables first.")
+    me = requests.get(f"{GRAPH_BASE}/me", params={"fields": "id,name", "access_token": token}, timeout=30)
+    if me.ok:
+        me_data = me.json()
+        if str(me_data.get("id")) != str(page_id):
+            print(
+                f"WARNING: Token belongs to '{me_data.get('name')}' (id={me_data.get('id')}), "
+                f"not Page id={page_id}. Switch 'User or Page' to your Page in Graph API Explorer!"
+            )
     r = requests.get(
         f"{GRAPH_BASE}/{page_id}",
         params={"fields": "id,name", "access_token": token},
@@ -83,6 +91,22 @@ def upload_reel(video_path, idea, lang="hi"):
         data={"upload_phase": "start", "access_token": token},
         timeout=30,
     )
+    if start_res.status_code == 403 and '"code":200' in start_res.text:
+        # Some Business apps in Development mode block /video_reels; fall back to /{page_id}/videos
+        caption = build_reel_caption(idea, lang=lang)
+        with open(path, "rb") as fh:
+            vid_res = requests.post(
+                f"{GRAPH_BASE}/{page_id}/videos",
+                data={"description": caption, "access_token": token},
+                files={"source": (path.name, fh, "video/mp4")},
+                timeout=180,
+            )
+        if not vid_res.ok:
+            raise RuntimeError(f"FB Reels & Video upload failed ({vid_res.status_code}): {vid_res.text[:400]}")
+        video_id = vid_res.json()["id"]
+        video_url = f"https://www.facebook.com/{page_id}/videos/{video_id}"
+        print("Uploaded to Facebook Page Video:", video_url)
+        return video_id, video_url
     if not start_res.ok:
         raise RuntimeError(f"FB Reels start failed ({start_res.status_code}): {start_res.text[:400]}")
     start_data = start_res.json()
