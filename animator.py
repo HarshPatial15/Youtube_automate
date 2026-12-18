@@ -50,6 +50,10 @@ GRADIENTS = [
     ("0x232526", "0x414345", "0x0f9b8e"),
     ("0x30104d", "0x7b2d8e", "0xe94057"),
 ]
+GENRE_BACKDROPS = {
+    "horror": ("0x090612", "0x240b24", "0x5c0a1e"),
+    "sad": ("0x0d1b2a", "0x1b263b", "0x415a77"),
+}
 CAST_BACKDROPS = {
     "dadi": ("0x641e46", "0xbc4774", "0xf5b35c"),
     "dada": ("0x1d3557", "0x457b9d", "0xe9c46a"),
@@ -494,7 +498,7 @@ def compose_scene(items, t, dt_line, sticker, punch_dt):
 
 
 # ------------------------------------------------------------------ captions + cuts + progress
-def build_captions(lines, durs, starts, total, lang, font, title=None):
+def build_captions(lines, durs, starts, total, lang, font, title=None, genre="comedy"):
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -535,7 +539,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     # subscribe CTA pill during the final punchline + tail
     cta_start = max(0.0, total - 1.9)
-    cta_text = "SUBSCRIBE FOR MORE 🔔" if lang == "en" else "रोज़ कॉमेडी के लिए SUBSCRIBE 🔔"
+    cta_map = {
+        "horror": ("SUBSCRIBE FOR MORE SCARY TALES 🔔", "अगली डरावनी कहानी के लिए SUBSCRIBE 🔔"),
+        "sad": ("SUBSCRIBE FOR MORE STORIES 🔔", "दिल छू लेने वाली कहानियों के लिए SUBSCRIBE 🔔"),
+        "comedy": ("SUBSCRIBE FOR MORE 🔔", "रोज़ कॉमेडी के लिए SUBSCRIBE 🔔"),
+    }
+    cta_en, cta_hi = cta_map.get(genre, cta_map["comedy"])
+    cta_text = cta_en if lang == "en" else cta_hi
     ev.append(f"Dialogue: 3,{tm(cta_start)},{tm(total)},Default,,0,0,0,,"
               f"{{\\an5\\pos(540,1590)\\fs52\\1c&H00FFFFFF&\\3c&H001E1EE6&\\4c&H80000000&\\bord10\\shad2"
               f"\\fscx80\\fscy80\\t(0,140,\\fscx105\\fscy105)\\t(140,240,\\fscx100\\fscy100)}}{cta_text}")
@@ -692,8 +702,10 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     print("Cast on screen:", ", ".join(cast_model.CAST[key]["label"] for key in slot_order),
           "| visuals:", idea["visual_mode_used"])
 
+    genre = idea.get("genre", "comedy")
     (d / "captions.ass").write_text(
-        build_captions(idea["lines"], durs, starts, total, lang, font, title=idea.get("title")), "utf-8"
+        build_captions(idea["lines"], durs, starts, total, lang, font,
+                       title=idea.get("title"), genre=genre), "utf-8"
     )
     levels = audio_levels(d / "narration.m4a", d)
 
@@ -709,13 +721,14 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     for i in range(n):
         if stickers[i] is not None:
             events.append((starts[i] + 0.05, "pop", 0.18))
-    events.append((speech_end + 0.02, random.choice(["rimshot", "rimshot", "boing", "ding"]), 0.28))
+    end_sfx = "sting" if genre == "horror" else ("ding" if genre == "sad" else random.choice(["rimshot", "rimshot", "boing", "ding"]))
+    events.append((speech_end + 0.02, end_sfx, 0.30 if genre == "horror" else 0.28))
     sfx.sfx_track(d / "sfx.wav", total, events)
     own = _own_music()
     if own:
         music_in = ["-stream_loop", "-1", "-i", str(own)]
     else:
-        sfx.music_track(d / "music.wav", total)
+        sfx.music_track(d / "music.wav", total, mood=genre)
         music_in = ["-i", "music.wav"]
 
     # ---- background
@@ -725,7 +738,7 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
                      "setsar=1,eq=brightness=-0.12")
     else:
         active_speaker = (idea.get("speakers") or ["bobo"])[0] if n else "bobo"
-        c = CAST_BACKDROPS.get(active_speaker, random.choice(GRADIENTS))
+        c = GENRE_BACKDROPS.get(genre) or CAST_BACKDROPS.get(active_speaker, random.choice(GRADIENTS))
         bg_in = ["-f", "lavfi", "-i",
                  f"gradients=s=1080x1920:r={FPS}:c0={c[0]}:c1={c[1]}:c2={c[2]}:nb_colors=3:speed=0.04"]
         cuts = "+".join(f"gte(t,{s:.2f})" for s in starts[1:]) or "0"

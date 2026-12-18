@@ -66,6 +66,10 @@ if unknown_cast:
     raise ValueError(f"Unknown YT_CAST character(s): {', '.join(sorted(unknown_cast))}")
 if FORMAT in {"cast", "auto"} and len(CAST_ALLOWED or CAST_NAMES) < 2:
     raise ValueError("YT_FORMAT=cast/auto requires at least two available characters.")
+GENRES = ("comedy", "horror", "sad")
+GENRE = os.getenv("YT_GENRE", "auto").strip().lower()
+if GENRE not in (*GENRES, "auto"):
+    raise ValueError("YT_GENRE must be 'comedy', 'horror', 'sad', or 'auto'.")
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 NICHE = os.getenv(
     "YT_NICHE",
@@ -160,13 +164,13 @@ def analyze_performance(db):
     if not scored:
         return {
             "scored": [], "best_style": "pov-skit", "avoid_styles": [],
-            "best_format": "cast", "best_visual_mode": "2d",
-            "top_avg_sec": None, "top_avg_ret": None,
+            "best_format": "cast", "best_visual_mode": "2d", "best_genre": "comedy",
+            "genre_counts": {}, "top_avg_sec": None, "top_avg_ret": None,
         }
 
     prior = sum(v["score"] for v in scored) / len(scored)
     by_style, style_ret = {}, {}
-    by_format, by_mode = {}, {}
+    by_format, by_mode, by_genre = {}, {}, {}
     for v in scored:
         st = v.get("style") or "pov-skit"
         by_style.setdefault(st, []).append(v["score"])
@@ -178,6 +182,9 @@ def analyze_performance(db):
         mode = v.get("visual_mode")
         if mode in {"2d", "3d"}:
             by_mode.setdefault(mode, []).append(v["score"])
+        gnr = v.get("genre") or "comedy"
+        if gnr in GENRES:
+            by_genre.setdefault(gnr, []).append(v["score"])
 
     best_style = _eb_best(by_style, prior)
     avoid_styles = [
@@ -189,6 +196,7 @@ def analyze_performance(db):
     ]
     best_format = _eb_best(by_format, prior) if by_format else "cast"
     best_visual_mode = _eb_best(by_mode, prior) if by_mode else "2d"
+    best_genre = _eb_best(by_genre, prior) if by_genre else "comedy"
 
     top_n = scored[:max(1, len(scored) // 4)]
     top_secs = [v["avg_sec"] for v in top_n if v.get("avg_sec") is not None]
@@ -199,9 +207,26 @@ def analyze_performance(db):
         "avoid_styles": avoid_styles,
         "best_format": best_format,
         "best_visual_mode": best_visual_mode,
+        "best_genre": best_genre,
+        "genre_counts": {g: len(by_genre.get(g, [])) for g in GENRES},
         "top_avg_sec": round(sum(top_secs) / len(top_secs), 1) if top_secs else None,
         "top_avg_ret": round(sum(top_rets) / len(top_rets), 1) if top_rets else None,
     }
+
+
+def resolve_genre(db, explore_rate=0.35):
+    """Pick 'comedy', 'horror', or 'sad': respects YT_GENRE, or automates variety + learning when 'auto'."""
+    if GENRE in GENRES:
+        return GENRE
+    insights = analyze_performance(db)
+    counts = insights["genre_counts"]
+    undertested = [g for g in GENRES if counts.get(g, 0) < 3]
+    if undertested and random.random() < 0.5:
+        return random.choice(undertested)
+    best = insights["best_genre"]
+    if random.random() < explore_rate:
+        return random.choice([g for g in GENRES if g != best])
+    return best
 
 
 def resolve_format(db, explore_rate=0.2):
@@ -336,8 +361,9 @@ def _parse(text):
     return json.loads(re.search(r"\{.*\}", text, re.S).group(0))
 
 
-def clean_idea(x, active_format=None):
+def clean_idea(x, active_format=None, active_genre=None):
     fmt = active_format or x.get("format") or (FORMAT if FORMAT != "auto" else "pov")
+    gnr = active_genre or x.get("genre") or (GENRE if GENRE != "auto" else "comedy")
     lines = [str(l).strip() for l in x["lines"] if str(l).strip()]
     n = len(lines)
     assert n >= 4 and x.get("title"), "script too short"
@@ -353,7 +379,8 @@ def clean_idea(x, active_format=None):
     emo = (list(x.get("emotions") or []) + ["neutral"] * n)[:n]
     emo = [e if e in EMOTION_NAMES else "neutral" for e in emo]
     emj = (list(x.get("emojis") or []) + [""] * n)[:n]
-    x.update(lines=lines, speakers=spk, emotions=emo, emojis=[str(e).strip()[:8] for e in emj], format=fmt)
+    x.update(lines=lines, speakers=spk, emotions=emo, emojis=[str(e).strip()[:8] for e in emj],
+             format=fmt, genre=gnr)
     x.setdefault("description", "")
     x.setdefault("tags", [])
     return x
@@ -363,6 +390,7 @@ def generate_idea(db):
     insights = analyze_performance(db)
     scored = insights["scored"]
     active_format = resolve_format(db)
+    active_genre = resolve_genre(db)
 
     def fmt(vs):
         out = []
@@ -419,10 +447,33 @@ def generate_idea(db):
             "- Keep Bobo as narrator; use at most one familiar supporting character only when the premise benefits."
         )
         speaker_rule = '- Use "bobo" for nearly every line; use no more than two speaker names.'
-    prompt = f"""You write scripts for YouTube Shorts comedy.
+    if active_genre == "horror":
+        genre_rules = (
+            "- GENRE: HORROR / SUSPENSE STORYTELLING.\n"
+            "- Dadi tells a creepy, suspenseful Indian horror story (late-night knock, old room, haunted peepal/banyan, shadow, or eerie warning) to the other character.\n"
+            "- Dadi stays calm/mysterious (smug/neutral) while the listener reacts with growing fear (shocked/panic).\n"
+            "- Build tension line-by-line and end with a chilling twist or sudden scary reversal that echoes Line 1."
+        )
+        voice_role = "a master Indian horror/suspense storyteller"
+    elif active_genre == "sad":
+        genre_rules = (
+            "- GENRE: EMOTIONAL / HEARTWARMING STORY.\n"
+            "- Start with a relatable everyday misunderstanding or complaint, then reveal a touching, emotional truth or family sacrifice.\n"
+            "- Use 'sad', 'shocked', and 'happy' emotions naturally; end with a warm, tear-jerking line that makes viewers comment."
+        )
+        voice_role = "an emotional, heartfelt Indian family storyteller"
+    else:
+        genre_rules = (
+            "- GENRE: COMEDY.\n"
+            "- Escalate one believable everyday Indian situation with sharp wit and end with a surprising funny punchline/callback."
+        )
+        voice_role = "a sharp stand-up comedian"
+
+    prompt = f"""You write scripts for YouTube Shorts ({active_genre}).
 Channel concept: {NICHE}
 Language of narration: {lang}
 Format: {active_format}
+Genre: {active_genre}
 
 {feedback}
 
@@ -431,13 +482,14 @@ Recent titles (do not repeat):
 
 Write 3 DIFFERENT candidate scripts. Rules for each:
 {format_rules}
-- Line 1 is a concrete, instantly understandable hook that creates a funny problem in under 2 seconds.
+{genre_rules}
+- Line 1 is a concrete, instantly understandable hook that creates a gripping problem/mystery in under 2 seconds.
 - Use 5 to 7 short lines and 35-55 spoken words total (roughly 13-22 seconds) for maximum retention and looping. No setup padding.
 - Every line must escalate the same situation; remove filler and generic reactions.
-- The final line must flip the audience's expectation with a clear, specific punchline or callback to Line 1 (so viewers rewatch).
-- In "description", ask a fun A-vs-B or relatable question that sparks comments (e.g. "आपके घर में भी ऐसा होता है? कमेंट में बताओ!").
+- The final line must flip the audience's expectation with a clear, specific twist/punchline or callback to Line 1 (so viewers rewatch).
+- In "description", ask a fun A-vs-B or relatable question that sparks comments (e.g. "आपके साथ भी ऐसा हुआ है? कमेंट में बताओ!").
 - Use natural spoken Hindi, not translated phrasing or random wordplay.
-- Voice: a sharp stand-up comedian, with specific details and escalating exaggeration. No generic motivation or cliches.
+- Voice: {voice_role}, with specific details and escalating tension. No generic motivation or cliches.
 {speaker_rule}
 - Short spoken sentences (max 12 words each), easy to say out loud.
 - emotions: the active speaker's face on each line (save the strongest reaction for the punchline).
@@ -450,7 +502,7 @@ Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
         try:
             for x in _parse(call_llm(prompt))["ideas"]:
                 try:
-                    cands.append(clean_idea(x, active_format))
+                    cands.append(clean_idea(x, active_format, active_genre))
                 except Exception:
                     pass
             if cands:
@@ -470,20 +522,20 @@ Return ONLY JSON: {{"ideas": [ {SCHEMA}, {SCHEMA}, {SCHEMA} ]}}"""
         if active_format == "cast" else
         "Reject forced dialogue, more than two speakers, filler, weak endings, and unclear setups."
     )
-    judge = f"""You are a ruthless comedy editor for YouTube Shorts. Here are {len(cands)} candidate scripts:
+    judge = f"""You are a ruthless YouTube Shorts {active_genre} editor. Here are {len(cands)} candidate scripts:
 {json.dumps(cands, ensure_ascii=False)}
 
-Score each 1-10 for: hook clarity, relatability, originality, escalation, punchline surprise, and natural Hindi delivery.
+Score each 1-10 for: hook clarity, relatability, originality, escalation, twist/ending impact, and natural Hindi delivery.
 {judge_rule} Pick the best one, then rewrite it
-to be funnier without changing its premise: sharper hook, tighter lines (max 10 words each), stronger twist.
+to be stronger without changing its premise: sharper hook, tighter lines (max 10 words each), stronger {active_genre} twist.
 Keep the same JSON fields and the same number of emotions/emojis as lines.
 Return ONLY JSON: {{"scores": [numbers], "best": index_starting_at_0, "improved": {SCHEMA}}}"""
     try:
         j = _parse(call_llm(judge))
         best = cands[int(j["best"])]
-        print("Comedy editor scores:", j.get("scores"))
+        print("Editor scores:", j.get("scores"))
         try:
-            best = clean_idea(j["improved"], active_format)
+            best = clean_idea(j["improved"], active_format, active_genre)
         except Exception:
             pass
         return best
@@ -524,15 +576,17 @@ VOICE_STYLE = {  # (rate, pitch) per emotion = a bit of acting
 }
 
 
-async def tts(text, voice, path, emotion="neutral", speaker="bobo"):
+async def tts(text, voice, path, emotion="neutral", speaker="bobo", genre="comedy"):
     import edge_tts
 
     rate, pitch = VOICE_STYLE.get(emotion, VOICE_STYLE["neutral"])
     cast_info = cast_model.CAST.get(speaker, cast_model.CAST["bobo"])
     emotion_rate = int(rate.replace("%", "").replace("+", ""))
     emotion_pitch = int(pitch.replace("Hz", "").replace("+", "").replace("-", "-"))
-    total_rate = emotion_rate + cast_info["rate"]
-    total_pitch = emotion_pitch + cast_info["pitch"]
+    genre_rate = -6 if (genre == "horror" and speaker == "dadi") else (-4 if genre == "sad" else 0)
+    genre_pitch = -4 if (genre == "horror" and speaker == "dadi") else 0
+    total_rate = emotion_rate + cast_info["rate"] + genre_rate
+    total_pitch = emotion_pitch + cast_info["pitch"] + genre_pitch
     total_rate = max(-90, min(100, total_rate))
     total_pitch = max(-50, min(50, total_pitch))
     rate_arg = f"+{total_rate}%" if total_rate >= 0 else f"{total_rate}%"
@@ -613,6 +667,7 @@ def make_video(idea):
     d.mkdir(parents=True)
     voice = VOICES[LANGUAGE]
 
+    genre = idea.get("genre", "comedy")
     parts, durs = [], []
     n = len(idea["lines"])
     emos = idea.get("emotions") or ["neutral"] * n
@@ -622,7 +677,7 @@ def make_video(idea):
         speaker = speakers[i] if i < len(speakers) else "bobo"
         cast_info = cast_model.CAST.get(speaker, cast_model.CAST["bobo"])
         line_voice = cast_model.VOICES.get(LANGUAGE, cast_model.VOICES["en"])[cast_info["gender"]]
-        asyncio.run(tts(line, line_voice, raw, emos[i] if i < len(emos) else "neutral", speaker))
+        asyncio.run(tts(line, line_voice, raw, emos[i] if i < len(emos) else "neutral", speaker, genre))
         p = d / f"l{i}.wav"
         pad = 0.35 if i == n - 2 else (0.0 if i == n - 1 else 0.08)  # snappy pacing + dramatic beat before punchline
         polish_audio(raw, p, pad)
@@ -655,9 +710,20 @@ def upload(path, idea, privacy):
     title = idea["title"][:90]
     if "#shorts" not in title.lower():
         title += " #Shorts"
-    sub_cta = "रोज़ ऐसी कॉमेडी के लिए Subscribe करो! 🔔" if LANGUAGE == "hi" else "Subscribe for daily comedy! 🔔"
-    extra_tags = ["hindicomedy", "desicomedy", "indianfamily", "relatable", "bobomate"] if LANGUAGE == "hi" else ["relatable", "skit", "bobomate"]
-    hashtags = "#hindicomedy #desicomedy #relatable #funny #comedy #bobomate" if LANGUAGE == "hi" else "#funny #comedy #relatable #skit"
+    genre = idea.get("genre", "comedy")
+    if LANGUAGE == "hi":
+        cta_map = {
+            "horror": ("अगली डरावनी कहानी के लिए Subscribe करो! 🔔", ["horror", "horrorstory", "hindistory", "suspense", "bhoot", "bobomate"], "#horror #horrorstory #suspense #hindistory #bobomate"),
+            "sad": ("दिल छू लेने वाली कहानियों के लिए Subscribe करो! 🔔", ["emotional", "hearttouching", "hindistory", "family", "bobomate"], "#emotional #hearttouching #hindistory #family #bobomate"),
+            "comedy": ("रोज़ ऐसी कॉमेडी के लिए Subscribe करो! 🔔", ["hindicomedy", "desicomedy", "indianfamily", "relatable", "bobomate"], "#hindicomedy #desicomedy #relatable #funny #comedy #bobomate"),
+        }
+    else:
+        cta_map = {
+            "horror": ("Subscribe for more scary stories! 🔔", ["horror", "scary", "suspense", "bobomate"], "#horror #scary #suspense #shorts #bobomate"),
+            "sad": ("Subscribe for more heartfelt stories! 🔔", ["emotional", "storytime", "family", "bobomate"], "#emotional #story #family #shorts #bobomate"),
+            "comedy": ("Subscribe for daily comedy! 🔔", ["relatable", "skit", "bobomate"], "#funny #comedy #relatable #skit"),
+        }
+    sub_cta, extra_tags, hashtags = cta_map.get(genre, cta_map["comedy"])
     desc = f"#Shorts\n{idea.get('description', '').strip()}\n\n{sub_cta}\n{hashtags}"
     body = {
         "snippet": {"title": title, "description": desc,
@@ -675,7 +741,7 @@ def upload(path, idea, privacy):
     db = load_db()
     used_format = idea.get("format") or (FORMAT if FORMAT != "auto" else "pov")
     db.append({"id": vid, "title": idea["title"], "style": idea.get("style"),
-               "format": used_format,
+               "format": used_format, "genre": genre,
                "visual_mode": idea.get("visual_mode_used", os.getenv("YT_VISUAL_MODE", "2d")),
                "keywords": idea.get("keywords"), "hook": idea["lines"][0], "lang": LANGUAGE,
                "url": url, "privacy": privacy,
@@ -757,7 +823,7 @@ def refresh_stats(show=True):
             ret_info = f" | top-25% avg retention {insights['top_avg_ret']}%" if insights["top_avg_ret"] is not None else ""
             avoid_info = f" | avoiding {', '.join(insights['avoid_styles'])}" if insights["avoid_styles"] else ""
             print(f"\nLearned from past videos: format={insights['best_format']} | style={insights['best_style']} "
-                  f"| visual={insights['best_visual_mode']}{ret_info}{avoid_info}")
+                  f"| genre={insights['best_genre']} | visual={insights['best_visual_mode']}{ret_info}{avoid_info}")
         print(f"{'score':>7} {'views':>6} {'likes':>5} {'cmts':>4} {'shr':>4} "
               f"{'watch%':>7} {'format':>6}  style / title")
         for v in sorted(db, key=lambda x: x.get("score") or 0, reverse=True):

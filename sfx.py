@@ -86,7 +86,18 @@ def rimshot():
     return _norm(buf)
 
 
-SFX = {"pop": pop, "whoosh": whoosh, "boing": boing, "ding": ding, "rimshot": rimshot}
+def sting():
+    """Eerie suspense hit for horror/twist endings."""
+    t = _t(1.1)
+    dissonant = np.sin(2 * np.pi * 155.56 * t) + 0.8 * np.sin(2 * np.pi * 164.81 * t) + 0.5 * np.sin(2 * np.pi * 233.08 * t)
+    return _norm((dissonant * np.exp(-t * 2.8)) + _put_return(t))
+
+
+def _put_return(t):
+    return np.sin(2 * np.pi * np.cumsum(95 * np.exp(-t * 14) + 38) / SR) * np.exp(-t * 6) * 0.9
+
+
+SFX = {"pop": pop, "whoosh": whoosh, "boing": boing, "ding": ding, "rimshot": rimshot, "sting": sting}
 
 
 def sfx_track(path, total, events):
@@ -98,13 +109,25 @@ def sfx_track(path, total, events):
 
 
 # ------------------------------------------------------------ music
-def music_track(path, total, seed=None):
+def music_track(path, total, seed=None, mood="comedy"):
     rng = random.Random(seed)
-    bpm = rng.choice([94, 100, 104, 108, 114])
+    if mood == "horror":
+        bpm = rng.choice([68, 74, 80])
+        root = rng.choice([110.0, 123.47, 130.81])
+        scale = [0, 1, 3, 6, 7]  # Phrygian / diminished suspense
+        swing = 0.0
+    elif mood == "sad":
+        bpm = rng.choice([72, 78, 84])
+        root = rng.choice([196.0, 220.0, 246.94])
+        scale = [0, 3, 5, 7, 10]  # minor pentatonic
+        swing = 0.0
+    else:
+        bpm = rng.choice([94, 100, 104, 108, 114])
+        root = rng.choice([220.0, 246.94, 261.63, 293.66, 329.63])
+        scale = rng.choice([[0, 3, 5, 7, 10], [0, 2, 4, 7, 9]])  # minor / major pentatonic
+        swing = rng.choice([0.0, 0.05])
+
     beat = 60.0 / bpm
-    root = rng.choice([220.0, 246.94, 261.63, 293.66, 329.63])
-    scale = rng.choice([[0, 3, 5, 7, 10], [0, 2, 4, 7, 9]])  # minor / major pentatonic
-    swing = rng.choice([0.0, 0.05])
 
     def freq(deg, octave):
         return root * 2 ** ((scale[deg % 5] + 12 * (deg // 5) + 12 * octave) / 12)
@@ -115,22 +138,48 @@ def music_track(path, total, seed=None):
     for s in range(steps):
         pos, bar = s % 8, (s // 8) % 4
         t = s * beat / 2 + (swing * beat if pos % 2 else 0)
-        if pos in (0, 4) or (pos == 6 and rng.random() < 0.3):
-            _put(buf, _kick(), t, 0.9)
-        if pos in (2, 6):
-            _put(buf, _snare(), t, 0.4)
-        _put(buf, _hat(), t, 0.16 if pos % 2 == 0 else 0.10)
-        if pos in (0, 3, 4, 6):
-            f = freq(prog[bar], -2)
-            tt = _t(0.34)
-            ph = 2 * np.pi * f * tt
-            _put(buf, (np.sin(ph) + 0.35 * np.sin(2 * ph)) * np.exp(-tt * 7), t, 0.45)
-        if pos % 2 == 1 and rng.random() < 0.55:
-            f = freq(prog[bar] + rng.choice([0, 2, 4, 5, 7]), 0)
-            tt = _t(0.26)
-            ph = 2 * np.pi * f * tt
-            tone = (np.sin(ph) + 0.4 * np.sin(2 * ph) + 0.2 * np.sin(3 * ph)) * np.exp(-tt * 9)
-            _put(buf, tone, t, 0.22)
+        if mood == "horror":
+            if pos in (0, 1):
+                _put(buf, _kick(), t, 0.65 if pos == 0 else 0.35)  # heartbeat thump
+            if pos % 2 == 0:
+                _put(buf, _hat(), t, 0.08)
+            if pos in (0, 4):
+                f = freq(prog[bar], -1)
+                tt = _t(0.7)
+                ph = 2 * np.pi * f * tt
+                _put(buf, (np.sin(ph) + 0.4 * np.sin(1.414 * ph)) * np.exp(-tt * 3.2), t, 0.40)
+            if pos == 6 and rng.random() < 0.6:
+                f = freq(prog[bar] + rng.choice([1, 3, 4]), 1)
+                tt = _t(0.45)
+                _put(buf, np.sin(2 * np.pi * f * tt) * np.exp(-tt * 6), t, 0.16)
+        elif mood == "sad":
+            if pos == 0:
+                _put(buf, _kick(), t, 0.4)
+            if pos in (0, 4):
+                f = freq(prog[bar], -2)
+                tt = _t(0.6)
+                _put(buf, np.sin(2 * np.pi * f * tt) * np.exp(-tt * 4), t, 0.35)
+            if pos in (0, 2, 4, 6) and rng.random() < 0.7:
+                f = freq(prog[bar] + rng.choice([0, 2, 3, 4]), 0)
+                tt = _t(0.45)
+                _put(buf, (np.sin(2 * np.pi * f * tt) + 0.2 * np.sin(4 * np.pi * f * tt)) * np.exp(-tt * 5), t, 0.22)
+        else:
+            if pos in (0, 4) or (pos == 6 and rng.random() < 0.3):
+                _put(buf, _kick(), t, 0.9)
+            if pos in (2, 6):
+                _put(buf, _snare(), t, 0.4)
+            _put(buf, _hat(), t, 0.16 if pos % 2 == 0 else 0.10)
+            if pos in (0, 3, 4, 6):
+                f = freq(prog[bar], -2)
+                tt = _t(0.34)
+                ph = 2 * np.pi * f * tt
+                _put(buf, (np.sin(ph) + 0.35 * np.sin(2 * ph)) * np.exp(-tt * 7), t, 0.45)
+            if pos % 2 == 1 and rng.random() < 0.55:
+                f = freq(prog[bar] + rng.choice([0, 2, 4, 5, 7]), 0)
+                tt = _t(0.26)
+                ph = 2 * np.pi * f * tt
+                tone = (np.sin(ph) + 0.4 * np.sin(2 * ph) + 0.2 * np.sin(3 * ph)) * np.exp(-tt * 9)
+                _put(buf, tone, t, 0.22)
     _write(path, _norm(buf, 0.8))
 
 
