@@ -196,7 +196,7 @@ def _draw_3d_ellipse(d, cx, cy, rx, ry, base, outline=INK, width=7, highlight=Tr
            fill=(255, 255, 255, 185))
 
 
-def draw_char(t, lvl, style, emo, punch, speaker="bobo"):
+def draw_char(t, lvl, style, emo, punch, speaker="bobo", gaze_x=0.0):
     img = Image.new("RGBA", (CH * SS, CH * SS), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     body, shade, accent = style["body"], style["shade"], style["accent"]
@@ -236,7 +236,7 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo"):
     # eyes + brows
     blink_phase = t % 3.4
     blink = 1 - abs(blink_phase - 0.08) / 0.08 if blink_phase < 0.16 else 0.0
-    gx, gy = math.sin(t * 0.9) * 10, math.cos(t * 1.3) * 6
+    gx, gy = gaze_x + math.sin(t * 0.9) * 6, math.cos(t * 1.3) * 5
     for side in (-1, 1):
         ex, ey = hx + side * 78, hy - 28
         ry = max(5, 62 * (1 - blink))
@@ -288,6 +288,12 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo"):
             _line(d, (x + a0[0], y + a0[1]), (x + b0[0], y + b0[1]), 7, fill=(225, 40, 40))
     elif extra == "tear":
         _e(d, hx - 96, hy + 28 + (t * 70) % 45, 9, 14, fill=(120, 200, 255), outline=INK, width=3)
+    if punch and emo["idle"] == "smile":
+        # Happy sparkles on heartwarming/comedy punchline
+        for sx0, sy0 in ((hx - 175, hy - 140), (hx + 175, hy - 135)):
+            r_sp = 10 + 4 * math.sin(t * 12)
+            _line(d, (sx0 - r_sp, sy0), (sx0 + r_sp, sy0), 5, fill=(255, 225, 80))
+            _line(d, (sx0, sy0 - r_sp), (sx0, sy0 + r_sp), 5, fill=(255, 225, 80))
 
     # Fixed cast looks use their designed accessories; Bobo keeps a random outfit.
     acc = look["acc"] if look else style["acc"]
@@ -433,7 +439,7 @@ def _blit(dst, src, x, y):
         dst.alpha_composite(src.crop((x0 - x, y0 - y, x1 - x, y1 - y)), (x0, y0))
 
 
-def _label(draw, text, cx, y, size):
+def _label(draw, text, cx, y, size, active=False):
     try:
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size)
     except OSError:
@@ -441,8 +447,9 @@ def _label(draw, text, cx, y, size):
     box = draw.textbbox((0, 0), text, font=font)
     width, padding = box[2] - box[0], 16
     x = cx - width // 2
+    fill = (255, 220, 70, 245) if active else (255, 255, 255, 200)
     draw.rounded_rectangle((x - padding, y - 8, x + width + padding, y + box[3] + 10),
-                           radius=20, fill=(255, 255, 255, 235), outline=INK, width=5)
+                           radius=20, fill=fill, outline=INK, width=6 if active else 4)
     draw.text((x, y), text, font=font, fill=INK)
 
 
@@ -467,12 +474,16 @@ def compose_scene(items, t, dt_line, sticker, punch_dt):
         if elapsed < 0:
             continue
         size = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["size"]
-        pop = 1.0 + (0.10 * math.exp(-10 * dt_line) if item["speaking"] else 0.0)
+        focus_scale = 1.07 if item["speaking"] else 0.90
+        pop = 1.0 + (0.09 * math.exp(-10 * dt_line) if item["speaking"] else 0.0)
         entrance = max(0.05, ease_out_back(elapsed / 0.45)) if elapsed < 0.45 else 1.0
         sprite, bob = _pose_sprite(
             item["img"], t, item["motion"], index * 2.2,
-            max(40, int(540 * size * pop * entrance)),
+            max(40, int(540 * size * focus_scale * pop * entrance)),
         )
+        # Lean slightly toward each other when speaking so it feels like a real conversation
+        lean = (-3.5 if index == 0 else 3.5) if item["speaking"] else (1.8 if index == 0 else -1.8)
+        sprite = sprite.rotate(lean, expand=True, resample=Image.BILINEAR)
         x = positions[index] - sprite.width // 2
         y = STRIP_H - 52 - sprite.height + bob
         if 0 <= punch_dt < 0.5:
@@ -485,7 +496,7 @@ def compose_scene(items, t, dt_line, sticker, punch_dt):
     for index, item in enumerate(items):
         if t - 0.14 * index >= 0.3:
             label = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["label"].upper()
-            _label(draw, label, positions[index], STRIP_H - 46, 34)
+            _label(draw, label, positions[index], STRIP_H - 46, 34, active=item["speaking"])
     if sticker is not None and dt_line >= 0:
         scale = max(0.05, ease_out_back(dt_line / 0.28)) * (1 + 0.04 * math.sin(t * 8))
         sticker = sticker.resize(
@@ -787,21 +798,22 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
             punch = t >= last_start
             speaker = speakers[li]
             items = []
-            for key in slot_order:
+            for idx, key in enumerate(slot_order):
+                gaze_x = (12.0 if idx == 0 else -12.0) if len(slot_order) > 1 else 0.0
                 if key == speaker:
                     sprite = sprite_cache.get((key, emotions[li], lvl > 0.12))
                     image = sprite if sprite is not None else draw_char(
-                        t, lvl, style, EMOTIONS[emotions[li]], punch, key)
+                        t, lvl, style, EMOTIONS[emotions[li]], punch, key, gaze_x=gaze_x)
                     items.append(dict(img=image, speaker=key, speaking=True, motion=lvl))
                     continue
                 punch_react = "panic" if genre == "horror" else "happy"
                 reaction = punch_react if punch else REACTION.get(emotions[li], "neutral")
                 sprite = sprite_cache.get((key, reaction, False))
                 if sprite is None:
-                    cache_key = (key, reaction, punch)
+                    cache_key = (key, reaction, punch, idx)
                     if i % 3 == 0 or cache_key not in idle_cache:
                         idle_cache[cache_key] = draw_char(
-                            t + 0.15, 0.0, style, EMOTIONS[reaction], punch, key)
+                            t + 0.15, 0.0, style, EMOTIONS[reaction], punch, key, gaze_x=gaze_x)
                     sprite = idle_cache[cache_key]
                 items.append(dict(img=sprite, speaker=key, speaking=False, motion=0.12))
             frame = compose_scene(items, t, t - starts[li], stickers[li],
