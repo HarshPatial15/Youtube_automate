@@ -16,7 +16,9 @@ Audio
   Put your own tracks in a folder called  music/  and they are used instead.
 """
 import array
+import json
 import math
+import multiprocessing
 import os
 import random
 import subprocess
@@ -28,7 +30,9 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import cast as cast_model
 
+import faces
 import sfx
+import vfx
 
 FPS = 30
 CH = 700  # character canvas size
@@ -63,17 +67,35 @@ CAST_BACKDROPS = {
     "papa": ("0x1d3557", "0x3a86ff", "0x8338ec"),
     "bobo": ("0x42275a", "0x734b6d", "0xe94057"),
 }
+# raise_  eyebrow height      tilt   eyebrow angle        idle  closed-mouth shape
+# pupil   pupil size multiplier asym   one-brow offset      extra face decoration
+# lean    body lean degrees     bounce idle bob multiplier
 EMOTIONS = {
-    "neutral": dict(raise_=0, tilt=0, idle="flat", pupil=1.0, extra=None, asym=0),
-    "happy": dict(raise_=8, tilt=0, idle="smile", pupil=1.1, extra=None, asym=0),
-    "smug": dict(raise_=0, tilt=0, idle="smirk", pupil=0.9, extra=None, asym=22),
-    "angry": dict(raise_=-6, tilt=16, idle="frown", pupil=0.8, extra="vein", asym=0),
-    "shocked": dict(raise_=30, tilt=0, idle="o", pupil=0.55, extra="sweat", asym=0),
-    "sad": dict(raise_=4, tilt=-14, idle="frown", pupil=1.15, extra="tear", asym=0),
-    "panic": dict(raise_=24, tilt=-8, idle="wobble", pupil=0.6, extra="sweat", asym=0),
+    "neutral":  dict(raise_=0,  tilt=0,   idle="flat",     pupil=1.00, extra=None,    asym=0,  lean=0,    bounce=1.0),
+    "happy":    dict(raise_=8,  tilt=0,   idle="smile",    pupil=1.10, extra=None,    asym=0,  lean=0,    bounce=1.25),
+    "smug":     dict(raise_=0,  tilt=0,   idle="smirk",    pupil=0.90, extra=None,    asym=22, lean=-4,   bounce=0.8),
+    "angry":    dict(raise_=-6, tilt=16,  idle="frown",    pupil=0.80, extra="vein",  asym=0,  lean=7,    bounce=1.3),
+    "shocked":  dict(raise_=30, tilt=0,   idle="o",        pupil=0.55, extra="sweat", asym=0,  lean=-8,   bounce=1.4),
+    "sad":      dict(raise_=4,  tilt=-14, idle="frown",    pupil=1.15, extra="tear",  asym=0,  lean=5,    bounce=0.55),
+    "panic":    dict(raise_=24, tilt=-8,  idle="wobble",   pupil=0.60, extra="sweat", asym=0,  lean=0,    bounce=1.6),
+    # --- added in the expanded emotion pass ---
+    "confused": dict(raise_=12, tilt=-10, idle="squiggle", pupil=1.05, extra="quest", asym=26, lean=-5,   bounce=0.85),
+    "excited":  dict(raise_=18, tilt=4,   idle="grin",     pupil=1.20, extra="star",  asym=0,  lean=-6,   bounce=1.55),
+    "scared":   dict(raise_=26, tilt=-6,  idle="tremble",  pupil=0.50, extra="sweat", asym=0,  lean=9,    bounce=1.35),
+    "crying":   dict(raise_=8,  tilt=-18, idle="sob",      pupil=1.25, extra="tear2", asym=0,  lean=6,    bounce=0.5),
+    "proud":    dict(raise_=6,  tilt=6,   idle="smile",    pupil=1.00, extra="star",  asym=0,  lean=-9,   bounce=0.9),
+    "sly":      dict(raise_=-4, tilt=10,  idle="smirk",    pupil=0.75, extra=None,    asym=30, lean=-3,   bounce=0.7),
+    "disgust":  dict(raise_=-2, tilt=12,  idle="grimace",  pupil=0.85, extra=None,    asym=18, lean=4,    bounce=0.75),
 }
-REACTION = {"neutral": "neutral", "happy": "happy", "smug": "shocked", "angry": "shocked",
-            "shocked": "panic", "sad": "sad", "panic": "shocked"}
+
+# How the LISTENER reacts while someone else is speaking: a real conversation needs
+# the silent character to respond, not idle at neutral.
+REACTION = {
+    "neutral": "neutral", "happy": "happy", "smug": "shocked", "angry": "scared",
+    "shocked": "panic", "sad": "sad", "panic": "shocked", "confused": "smug",
+    "excited": "happy", "scared": "scared", "crying": "sad", "proud": "smug",
+    "sly": "confused", "disgust": "confused",
+}
 TWO_D_CAST = {"bobo", "dadi"}
 STRIP_W, STRIP_H = 1080, 760
 EMOJI_FONTS = [
@@ -196,7 +218,15 @@ def _draw_3d_ellipse(d, cx, cy, rx, ry, base, outline=INK, width=7, highlight=Tr
            fill=(255, 255, 255, 185))
 
 
-def draw_char(t, lvl, style, emo, punch, speaker="bobo", gaze_x=0.0):
+def draw_char(t, lvl, style, emo, punch, speaker="bobo", gaze_x=0.0, intensity=1.0):
+    """One character frame. `intensity` (0..1) scales how hard the emotion is played,
+    so the writer can ask for a small worry or a full meltdown with the same emotion."""
+    intensity = max(0.15, min(1.4, intensity))
+    emo = dict(emo)
+    for k in ("raise_", "tilt", "asym", "lean"):
+        emo[k] = emo.get(k, 0) * intensity
+    emo["pupil"] = 1.0 + (emo.get("pupil", 1.0) - 1.0) * intensity
+    emo.setdefault("bounce", 1.0)
     img = Image.new("RGBA", (CH * SS, CH * SS), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     body, shade, accent = style["body"], style["shade"], style["accent"]
@@ -206,7 +236,7 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo", gaze_x=0.0):
         body = look["skin"]
         shade = look["outfit"]
         accent = look.get("accent", shade)
-    bob = math.sin(t * 7) * 6 - lvl * 14
+    bob = math.sin(t * 7) * 6 * emo["bounce"] - lvl * 14
     sx, sy = 1 - 0.05 * lvl, 1 + 0.07 * lvl
     hx, hy = 350, 300 + bob
 
@@ -267,6 +297,29 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo", gaze_x=0.0):
         elif idle == "wobble":
             pts = [(mx - 55 + i * 22, my + 12 + (9 if i % 2 else -9)) for i in range(6)]
             d.line([(x * SS, y * SS) for x, y in pts], fill=INK, width=8 * SS, joint="curve")
+        elif idle == "squiggle":          # confused: lopsided wavy mouth
+            pts = [(mx - 48 + i * 24, my + 10 + (7 if i % 2 else -7) + i * 2) for i in range(5)]
+            d.line([(x * SS, y * SS) for x, y in pts], fill=INK, width=8 * SS, joint="curve")
+        elif idle == "grin":              # excited/proud: wide open grin with teeth
+            _e(d, mx, my + 8, 72, 44, fill=(120, 30, 50), outline=INK, width=7)
+            d.rectangle([(mx - 66) * SS, (my - 30) * SS, (mx + 66) * SS, (my - 6) * SS],
+                        fill=(255, 255, 255))
+            _arc(d, (mx - 72, my - 36, mx + 72, my + 52), 10, 170)
+        elif idle == "tremble":           # scared: small shivering worried mouth
+            shake = 4 * math.sin(t * 34)
+            pts = [(mx - 44 + i * 22, my + 6 + shake * (1 if i % 2 else -1)
+                    + (6 if i % 2 else -6)) for i in range(5)]
+            d.line([(x * SS, y * SS) for x, y in pts], fill=INK, width=8 * SS, joint="curve")
+            _arc(d, (mx - 52, my + 22, mx + 52, my + 74), 200, 340, width=6)
+        elif idle == "sob":               # crying: open wailing mouth
+            _e(d, mx, my + 18, 40, 34 + 6 * math.sin(t * 7), fill=(120, 30, 50),
+               outline=INK, width=7)
+            _arc(d, (mx - 56, my + 30, mx + 56, my + 86), 200, 340)
+        elif idle == "grimace":           # disgust: clenched zigzag
+            pts = [(mx - 52 + i * 21, my + 10 + (11 if i % 2 else -11)) for i in range(6)]
+            d.line([(x * SS, y * SS) for x, y in pts], fill=INK, width=9 * SS)
+            d.rectangle([(mx - 46) * SS, (my - 2) * SS, (mx + 46) * SS, (my + 6) * SS],
+                        fill=(255, 255, 255))
         else:
             _line(d, (mx - 40, my + 8), (mx + 40, my + 8), 9)
     else:
@@ -288,7 +341,23 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo", gaze_x=0.0):
             _line(d, (x + a0[0], y + a0[1]), (x + b0[0], y + b0[1]), 7, fill=(225, 40, 40))
     elif extra == "tear":
         _e(d, hx - 96, hy + 28 + (t * 70) % 45, 9, 14, fill=(120, 200, 255), outline=INK, width=3)
-    if punch and emo["idle"] == "smile":
+    elif extra == "tear2":   # crying: a stream from both eyes
+        for side in (-1, 1):
+            for k in range(3):
+                drop = (t * 150 + k * 30) % 110
+                _e(d, hx + side * 92, hy + 20 + drop, 8 + k, 13 + k,
+                   fill=(120, 200, 255, 220), outline=INK, width=2)
+    elif extra == "quest":   # confused: floating question mark
+        qx, qy = hx + 252, hy - 152 + 9 * math.sin(t * 3)
+        _arc(d, (qx - 26, qy - 34, qx + 26, qy + 10), 160, 20, width=9)
+        _line(d, (qx + 4, qy + 8), (qx + 4, qy + 26), 9)
+        _e(d, qx + 4, qy + 42, 6, 6, fill=INK)
+    elif extra == "star":    # excited/proud: twinkles by the head
+        for sx0, sy0, ph in ((hx - 196, hy - 150, 0.0), (hx + 196, hy - 125, 1.7)):
+            r_sp = 13 + 6 * math.sin(t * 9 + ph)
+            _line(d, (sx0 - r_sp, sy0), (sx0 + r_sp, sy0), 6, fill=(255, 225, 80))
+            _line(d, (sx0, sy0 - r_sp), (sx0, sy0 + r_sp), 6, fill=(255, 225, 80))
+    if punch and emo["idle"] in ("smile", "grin"):
         # Happy sparkles on heartwarming/comedy punchline
         for sx0, sy0 in ((hx - 175, hy - 140), (hx + 175, hy - 135)):
             r_sp = 10 + 4 * math.sin(t * 12)
@@ -362,16 +431,20 @@ def draw_char(t, lvl, style, emo, punch, speaker="bobo", gaze_x=0.0):
     return img.reduce(SS)
 
 
-def _pose_sprite(sprite, t, motion, phase, size):
+def _pose_sprite(sprite, t, motion, phase, size, lean=0.0):
+    """Scale and rotate in a single pass (separate passes cost about 3x as much)."""
     motion = max(0.0, min(1.0, motion))
-    scale = 1 + 0.04 * math.sin(t * 5 + phase) + 0.035 * motion
-    angle = 4.5 * math.sin(t * 3.4 + phase) + 2.5 * motion
-    w = max(1, int(size * scale))
-    h = max(1, int(size * scale))
-    posed = sprite.resize((w, h), Image.BICUBIC)
-    posed = posed.rotate(angle, resample=Image.BICUBIC, expand=True)
-    bob = int(13 * math.sin(t * 6 + phase) - 10 * motion)
-    return posed, bob
+    side = max(1.0, size * (1 + 0.04 * math.sin(t * 5 + phase) + 0.035 * motion))
+    angle = math.radians(4.5 * math.sin(t * 3.4 + phase) + 2.5 * motion + lean)
+    k = sprite.width / side
+    ca, sa = math.cos(angle), math.sin(angle)
+    out = int(side * (abs(ca) + abs(sa))) + 1
+    half, mid = out / 2, sprite.width / 2
+    a, b, d, e = ca * k, -sa * k, sa * k, ca * k
+    posed = sprite.transform((out, out), Image.AFFINE,
+                             (a, b, mid - (a + b) * half, d, e, mid - (d + e) * half),
+                             resample=Image.BILINEAR)
+    return posed, int(13 * math.sin(t * 6 + phase) - 10 * motion)
 
 
 def compose(base, t, dt_line, sticker, dt_sticker, punch_dt, companion=None, speaker="bobo",
@@ -453,19 +526,34 @@ def _label(draw, text, cx, y, size, active=False):
     draw.text((x, y), text, font=font, fill=INK)
 
 
-def compose_scene(items, t, dt_line, sticker, punch_dt):
-    """Render one or two characters in a transparent 1080x760 scene strip."""
-    strip = Image.new("RGBA", (STRIP_W, STRIP_H), (0, 0, 0, 0))
+COUNTER = 165  # height of the counter inside the human cast strip
+
+
+def _counter(draw, top, bottom):
+    """Wooden counter in front of the human cast, whose renders stop at the shins."""
+    draw.rectangle([0, top, 1080, bottom], fill=(96, 60, 42, 255))
+    draw.rectangle([0, top, 1080, top + 20], fill=(150, 100, 66, 255))
+    draw.rectangle([0, top + 20, 1080, top + 28], fill=(66, 40, 28, 255))
+
+
+def compose_scene(items, t, dt_line, sticker, punch_dt, cam=1.0,
+                  strip_h=STRIP_H, base=620, counter=False):
+    """Render one or two characters in a transparent 1080x760 scene strip.
+
+    `cam` is the camera push-in: >1 brings the cast closer to the lens, which is how
+    the twist line and high-intensity reactions get their emphasis."""
+    strip = Image.new("RGBA", (STRIP_W, strip_h), (0, 0, 0, 0))
     if len(items) == 1:
         item = items[0]
-        size = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["size"]
+        size = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["size"] * cam
         canvas = compose(item["img"], t, dt_line, sticker, dt_line, punch_dt,
                          speaker=item["speaker"], cast_size=size, motion=item["motion"])
-        strip.alpha_composite(canvas.resize((760, 760), Image.BILINEAR),
-                              ((STRIP_W - 760) // 2, 0))
+        side = int(base * 1.35 * cam)
+        _blit(strip, canvas.resize((side, side), Image.BILINEAR),
+              (STRIP_W - side) // 2, strip_h - side)
         return strip
 
-    positions = (285, 795)
+    positions = (280, 800)
     draw = ImageDraw.Draw(strip)
     active_x = positions[0]
     for index in sorted(range(len(items)), key=lambda i: items[i]["speaking"]):
@@ -477,15 +565,16 @@ def compose_scene(items, t, dt_line, sticker, punch_dt):
         focus_scale = 1.07 if item["speaking"] else 0.90
         pop = 1.0 + (0.09 * math.exp(-10 * dt_line) if item["speaking"] else 0.0)
         entrance = max(0.05, ease_out_back(elapsed / 0.45)) if elapsed < 0.45 else 1.0
+        # Lean toward each other when speaking, plus the emotion's own body lean, so the
+        # posture itself carries the feeling (proud leans back, scared recoils).
+        lean = (-3.5 if index == 0 else 3.5) if item["speaking"] else (1.8 if index == 0 else -1.8)
+        lean += item.get("lean", 0.0) * (0.35 if index == 0 else -0.35)
         sprite, bob = _pose_sprite(
             item["img"], t, item["motion"], index * 2.2,
-            max(40, int(540 * size * focus_scale * pop * entrance)),
+            max(40, int(base * size * focus_scale * pop * entrance * cam)), lean=lean,
         )
-        # Lean slightly toward each other when speaking so it feels like a real conversation
-        lean = (-3.5 if index == 0 else 3.5) if item["speaking"] else (1.8 if index == 0 else -1.8)
-        sprite = sprite.rotate(lean, expand=True, resample=Image.BILINEAR)
         x = positions[index] - sprite.width // 2
-        y = STRIP_H - 52 - sprite.height + bob
+        y = strip_h - 44 - sprite.height + bob
         if 0 <= punch_dt < 0.5:
             x += int(random.uniform(-9, 9) * (1 - punch_dt / 0.5))
             y += int(random.uniform(-7, 7) * (1 - punch_dt / 0.5))
@@ -493,10 +582,12 @@ def compose_scene(items, t, dt_line, sticker, punch_dt):
         if item["speaking"]:
             active_x = positions[index]
 
+    if counter:
+        _counter(draw, strip_h - COUNTER, strip_h)
     for index, item in enumerate(items):
         if t - 0.14 * index >= 0.3:
             label = cast_model.CAST.get(item["speaker"], cast_model.CAST["bobo"])["label"].upper()
-            _label(draw, label, positions[index], STRIP_H - 46, 34, active=item["speaking"])
+            _label(draw, label, positions[index], strip_h - 56, 46, active=item["speaking"])
     if sticker is not None and dt_line >= 0:
         scale = max(0.05, ease_out_back(dt_line / 0.28)) * (1 + 0.04 * math.sin(t * 8))
         sticker = sticker.resize(
@@ -509,7 +600,15 @@ def compose_scene(items, t, dt_line, sticker, punch_dt):
 
 
 # ------------------------------------------------------------------ captions + cuts + progress
-def build_captions(lines, durs, starts, total, lang, font, title=None, genre="comedy"):
+# YouTube Shorts draws its own UI over the frame: channel row, title and buttons sit in
+# roughly the bottom 330px, the top ~160px holds the back/more row. Anything we want the
+# viewer to actually read has to live between those bands.
+SAFE_TOP = 230
+SAFE_BOTTOM = 1920 - 390
+
+
+def build_captions(lines, durs, starts, total, lang, font, title=None, genre="comedy",
+                   loop_seam=True, word_marks=None, caption_y=560):
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -541,49 +640,98 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     # top hook banner in first ~2.5s to stop scrollers even on mute
     if title:
         hook_txt = title.replace("#Shorts", "").replace("#shorts", "").replace("{", "(").replace("}", ")").strip()
+        hook_txt = "".join(ch for ch in hook_txt if ord(ch) < 0x2600).strip()  # emoji draw as boxes
         if len(hook_txt) > 44:
             hook_txt = hook_txt[:41].rstrip() + "..."
         hook_end = min(2.6, max(1.2, total * 0.35))
         ev.append(f"Dialogue: 3,{tm(0)},{tm(hook_end)},Default,,0,0,0,,"
-                  f"{{\\an5\\pos(540,210)\\fs58\\1c&H00D5FF&\\3c&H000000&\\bord8\\shad2"
+                  f"{{\\an5\\pos(540,{SAFE_TOP})\\fs58\\1c&H00D5FF&\\3c&H000000&\\bord8\\shad2"
                   f"\\fscx85\\fscy85\\t(0,120,\\fscx100\\fscy100)\\fad(0,220)}}{hook_txt}")
 
     # subscribe CTA pill during the final punchline + tail
     cta_start = max(0.0, total - 1.9)
     cta_map = {
-        "horror": ("❤️ LIKE & SUBSCRIBE FOR SCARY TALES 🔔", "पसंद आए तो ❤️ LIKE + SUBSCRIBE 🔔"),
-        "sad": ("❤️ LIKE & SUBSCRIBE FOR MORE STORIES 🔔", "दिल छुआ तो ❤️ LIKE + SUBSCRIBE 🔔"),
-        "comedy": ("❤️ LIKE & SUBSCRIBE FOR MORE 🔔", "❤️ LIKE + SUBSCRIBE 🔔"),
+        "horror": ("❤️ LIKE & SUBSCRIBE FOR SCARY TALES", "पसंद आए तो ❤️ LIKE + SUBSCRIBE"),
+        "sad": ("❤️ LIKE & SUBSCRIBE FOR MORE STORIES", "दिल छुआ तो ❤️ LIKE + SUBSCRIBE"),
+        "comedy": ("❤️ LIKE & SUBSCRIBE FOR MORE", "❤️ LIKE + SUBSCRIBE"),
     }
     cta_en, cta_hi = cta_map.get(genre, cta_map["comedy"])
     cta_text = cta_en if lang == "en" else cta_hi
     ev.append(f"Dialogue: 3,{tm(cta_start)},{tm(total)},Default,,0,0,0,,"
-              f"{{\\an5\\pos(540,1590)\\fs52\\1c&H00FFFFFF&\\3c&H001E1EE6&\\4c&H80000000&\\bord10\\shad2"
+              f"{{\\an5\\pos(540,{SAFE_TOP})\\fs52\\1c&H00FFFFFF&\\3c&H001E1EE6&\\4c&H80000000&\\bord10\\shad2"
               f"\\fscx80\\fscy80\\t(0,140,\\fscx105\\fscy105)\\t(140,240,\\fscx100\\fscy100)}}{cta_text}")
 
-    for line, dur, t in zip(lines, durs, starts):
+    # Loop seam: in the last beat, bring line 1 back as a small echo at the top. Shorts
+    # replay automatically, so ending on the opening image makes the restart feel
+    # deliberate -- that is what pushes average view percentage past 100%.
+    if loop_seam and lines:
+        seam = lines[0].replace("{", "(").replace("}", ")").strip()
+        if len(seam) > 40:
+            seam = seam[:37].rstrip() + "..."
+        seam_start = max(0.0, total - 1.25)
+        ev.append(f"Dialogue: 3,{tm(seam_start)},{tm(total)},Default,,0,0,0,,"
+                  f"{{\\an5\\pos(540,{SAFE_TOP + 95})\\fs44\\1c&H00FFFFFF&\\3c&H00000000&\\bord7\\shad1"
+                  f"\\alpha&H30&\\fad(260,0)}}{seam}")
+
+    for idx, (line, dur, t) in enumerate(zip(lines, durs, starts)):
         text = line.replace("{", "(").replace("}", ")").replace("\n", " ")
         words = text.split()
         if not words:
             continue
-        w = [len(x) + (4 if x[-1] in ",;:" else 7 if x[-1] in ".?!" else 0) + 2 for x in words]
-        tot = sum(w)
-        s_list, acc = [], 0.0
-        for x in w:
-            s_list.append(t + dur * acc / tot)
-            acc += x
-        e_list = s_list[1:] + [t + dur]
+
+        marks = (word_marks or [None] * len(lines))[idx] if word_marks else None
+        if marks and len(marks) >= max(2, len(words) // 2):
+            # Real timings from the speech engine: each word lights up on the frame
+            # it is actually spoken, instead of being guessed from its length.
+            words = [m[0] for m in marks]
+            s_list = [t + m[1] for m in marks]
+            e_list = [t + m[2] for m in marks]
+        else:
+            w = [len(x) + (4 if x[-1] in ",;:" else 7 if x[-1] in ".?!" else 0) + 2 for x in words]
+            tot = sum(w)
+            s_list, acc = [], 0.0
+            for x in w:
+                s_list.append(t + dur * acc / tot)
+                acc += x
+            e_list = s_list[1:] + [t + dur]
         shown = [x.upper() if lang == "en" else x for x in words]
         for ci in range(0, len(words), 3):
             chunk = range(ci, min(ci + 3, len(words)))
             for k in chunk:
                 parts = [("{\\c&H00D5FF&}" + shown[j] + "{\\c&HFFFFFF&}") if j == k else shown[j] for j in chunk]
-                pop = "{\\an5\\pos(540,560)\\fscx82\\fscy82\\t(0,110,\\fscx100\\fscy100)}"
+                pop = "{\\an5\\pos(540,%d)\\fscx82\\fscy82\\t(0,110,\\fscx100\\fscy100)}" % caption_y
                 ev.append(f"Dialogue: 1,{tm(s_list[k])},{tm(e_list[k])},Default,,0,0,0,,{pop}{' '.join(parts)}")
     return header + "\n".join(ev)
 
 
 # ------------------------------------------------------------------ render
+_ENCODER = None
+
+
+def video_encoder():
+    """Prefer the GPU encoder when ffmpeg exposes one -- NVENC encodes a Short in
+    seconds where libx264 takes a minute. Falls back to x264 everywhere else."""
+    global _ENCODER
+    if _ENCODER is not None:
+        return _ENCODER
+    x264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
+    nvenc = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"]
+    _ENCODER = x264
+    if os.getenv("YT_ENCODER", "auto").strip().lower() not in ("x264", "libx264", "cpu"):
+        # Being listed by ffmpeg does not mean the GPU works, so encode a few real frames.
+        try:
+            ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+            ok = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                 "color=s=1080x1920:r=30:d=0.2", "-pix_fmt", "yuv420p", *nvenc, "-f", "null", "-"],
+                capture_output=True, timeout=30).returncode == 0
+            if ok:
+                _ENCODER = nvenc
+        except Exception:
+            pass
+    return _ENCODER
+
+
 def _own_music():
     folder = Path(__file__).parent / "music"
     if not folder.exists():
@@ -670,7 +818,80 @@ def get_3d_sprite(speaker, emotion):
     return None, None
 
 
-def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
+HUMAN_CACHE = Path(__file__).parent / "cache" / "human-v2"
+
+
+HUMAN_FRAMES = int(os.getenv("YT_HUMAN_FRAMES", "16"))   # frames in one idle loop
+HUMAN_SIZE = int(os.getenv("YT_HUMAN_SIZE", "700"))
+HUMAN_LOOP_SECONDS = 1.7                                # how long that loop takes
+
+
+def human_frame_paths(speaker, emotion, shot="half", size=None, frames=None):
+    size = size or HUMAN_SIZE
+    frames = frames or HUMAN_FRAMES
+    stem = HUMAN_CACHE / f"{speaker}-{emotion}-{shot}-{size}-n{frames}"
+    return ([stem.with_name(f"{stem.name}-f{i:02d}.png") for i in range(frames)],
+            stem.with_suffix(".json"))
+
+
+def get_human_cast(needed, shot="half"):
+    """{(speaker, emotion): (frames, meta)} for every pose a video needs.
+
+    Missing poses are rendered together in one Blender launch and cached on disk.
+    Poses that could not be rendered are left out of the result."""
+    HUMAN_CACHE.mkdir(parents=True, exist_ok=True)
+    blender = _blender_binary()
+    missing = []
+    for speaker, emotion in sorted(needed):
+        paths, meta_path = human_frame_paths(speaker, emotion, shot)
+        if not (meta_path.is_file() and all(fp.is_file() for fp in paths)):
+            missing.append((speaker, emotion, meta_path.with_suffix(".png")))
+    if missing and blender:
+        print(f"Rendering {len(missing)} new 3D poses in Blender (cached afterwards)...")
+        jobs = HUMAN_CACHE / f"jobs-{os.getpid()}.json"
+        jobs.write_text(json.dumps([
+            dict(character=sp, emotion=em, shot=shot, size=HUMAN_SIZE, frames=HUMAN_FRAMES,
+                 output=_blender_path_arg(out, blender)) for sp, em, out in missing]), "utf-8")
+        script = Path(__file__).parent / "blender_human_cast.py"
+        result = subprocess.run(
+            [blender, "--background", "--python", _blender_path_arg(script, blender), "--",
+             "--jobs", _blender_path_arg(jobs, blender)],
+            capture_output=True, text=True, errors="replace")
+        jobs.unlink(missing_ok=True)
+        if result.stdout.count("HUMAN_RENDER_OK") < len(missing):
+            print("Some 3D poses failed:", (result.stderr or result.stdout)[-600:])
+    cast = {}
+    for speaker, emotion in needed:
+        paths, meta_path = human_frame_paths(speaker, emotion, shot)
+        try:
+            cast[(speaker, emotion)] = ([Image.open(fp).convert("RGBA") for fp in paths],
+                                        json.loads(meta_path.read_text("utf-8")))
+        except (OSError, ValueError):
+            pass
+    return cast
+
+
+_FRAME_FN = None
+
+
+def _call_frame(i):
+    return _FRAME_FN(i)
+
+
+def _frame_pool(fn):
+    """Workers that draw frames in parallel. Fork shares the loaded sprites between them
+    instead of copying them, which matters in WSL's limited memory. Windows cannot fork,
+    so it renders in one process. YT_WORKERS=1 turns this off."""
+    global _FRAME_FN
+    workers = int(os.getenv("YT_WORKERS", "0")) or max(1, min(8, (os.cpu_count() or 2) - 1))
+    if workers < 2 or "fork" not in multiprocessing.get_all_start_methods():
+        return None
+    _FRAME_FN = fn
+    return multiprocessing.get_context("fork").Pool(workers)
+
+
+def render(d, idea, durs, total, lang, font, have_bg, visual_mode="human",
+           word_marks=None):
     d = Path(d)
     n = len(durs)
     starts = [sum(durs[:i]) for i in range(n)]
@@ -678,6 +899,17 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
 
     emotions = (list(idea.get("emotions") or []) + ["neutral"] * n)[:n]
     emotions = [e if e in EMOTIONS else "neutral" for e in emotions]
+    # How hard to play each emotion (0..1). Missing values default to a strong-but-not-max 0.8.
+    raw_int = (list(idea.get("intensities") or []) + [0.8] * n)[:n]
+    intensities = []
+    for value in raw_int:
+        try:
+            intensities.append(max(0.15, min(1.0, float(value))))
+        except (TypeError, ValueError):
+            intensities.append(0.8)
+    # The twist always lands at full force regardless of what the writer asked for.
+    if intensities:
+        intensities[-1] = max(intensities[-1], 0.95)
     emojis = (list(idea.get("emojis") or []) + [""] * n)[:n]
     stickers = [emoji_image(e, size=135) if e else None for e in emojis]
 
@@ -687,6 +919,27 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     if len(slot_order) == 1 and slot_order[0] != "bobo":
         slot_order.append("bobo")
     speakers = [speaker if speaker in slot_order else slot_order[-1] for speaker in speakers]
+
+    genre = idea.get("genre", "comedy")
+
+    # ---- human mode: one cached 3D body per (character, emotion); the face is
+    # drawn in 2D every frame by faces.py so lip-sync costs nothing extra.
+    human_cache = {}
+    if visual_mode == "human":
+        needed = set()
+        for i, active_speaker in enumerate(speakers):
+            needed.add((active_speaker, emotions[i]))
+            listener_emotion = ("panic" if genre == "horror" else "happy") if i == n - 1 \
+                else REACTION.get(emotions[i], "neutral")
+            for listener in slot_order:
+                if listener != active_speaker:
+                    needed.add((listener, listener_emotion))
+        human_cache = get_human_cast(needed)
+        if human_cache:
+            idea["visual_mode_used"] = "human"
+        else:
+            print("Blender unavailable -- falling back to 2D cartoon characters.")
+            visual_mode = "2d"
 
     sprite_cache = {}
     if visual_mode == "3d":
@@ -704,7 +957,9 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
             sprite_cache[(speaker, emotion, True)] = talking
     available_sprites = list(sprite_cache.values())
     has_2d_cast = bool(set(slot_order) & TWO_D_CAST)
-    if available_sprites and all(sprite is not None for sprite in available_sprites) and not has_2d_cast:
+    if visual_mode == "human" and human_cache:
+        idea["visual_mode_used"] = "human"
+    elif available_sprites and all(sprite is not None for sprite in available_sprites) and not has_2d_cast:
         idea["visual_mode_used"] = "3d"
     elif any(sprite is not None for sprite in available_sprites):
         idea["visual_mode_used"] = "mixed"
@@ -713,10 +968,10 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
     print("Cast on screen:", ", ".join(cast_model.CAST[key]["label"] for key in slot_order),
           "| visuals:", idea["visual_mode_used"])
 
-    genre = idea.get("genre", "comedy")
     (d / "captions.ass").write_text(
         build_captions(idea["lines"], durs, starts, total, lang, font,
-                       title=idea.get("title"), genre=genre), "utf-8"
+                       title=idea.get("title"), genre=genre, word_marks=word_marks,
+                       caption_y=430 if visual_mode == "human" else 560), "utf-8"
     )
     levels = audio_levels(d / "narration.m4a", d)
 
@@ -754,23 +1009,33 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
         music_in = ["-i", "music.wav"]
 
     # ---- background
+    # Per-genre colour grade + vignette, done in ffmpeg because it is far cheaper there
+    # than compositing a full-frame layer in Python on every frame.
+    grade = {
+        "horror": "eq=saturation=0.55:contrast=1.22:brightness=-0.06,vignette=PI/3.4",
+        "sad": "eq=saturation=0.72:contrast=1.04,vignette=PI/4.5",
+        "comedy": "eq=saturation=1.02:contrast=1.04:brightness=-0.05",
+    }.get(genre, "eq=saturation=1.0:brightness=-0.04")
+
     if have_bg:
         bg_in = ["-stream_loop", "-1", "-i", "bg.mp4"]
         bg_filter = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-                     "setsar=1,eq=brightness=-0.12")
+                     f"setsar=1,eq=brightness=-0.12,{grade}")
     else:
         active_speaker = (idea.get("speakers") or ["bobo"])[0] if n else "bobo"
         c = GENRE_BACKDROPS.get(genre) or CAST_BACKDROPS.get(active_speaker, random.choice(GRADIENTS))
         bg_in = ["-f", "lavfi", "-i",
                  f"gradients=s=1080x1920:r={FPS}:c0={c[0]}:c1={c[1]}:c2={c[2]}:nb_colors=3:speed=0.04"]
         cuts = "+".join(f"gte(t,{s:.2f})" for s in starts[1:]) or "0"
-        bg_filter = f"hue=h='4*t+20*({cuts})',setsar=1"
+        bg_filter = f"hue=h='6*sin(t)+12*mod({cuts},2)',setsar=1,{grade}"
 
+    # The piped layer is now the whole 1080x1920 frame: the cast strip sits at y=760 and
+    # the VFX (speed lines, confetti, fog, flashes) need the full canvas around it.
     inputs = [*bg_in, "-i", "narration.m4a",
-              "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{STRIP_W}x{STRIP_H}", "-r", str(FPS), "-i", "-",
+              "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1080x1920", "-r", str(FPS), "-i", "-",
               *music_in, "-i", "sfx.wav"]
     fc = (f"[0:v]{bg_filter}[bg];[2:v]format=rgba[ch];"
-          f"[bg][ch]overlay=x=0:y=760:shortest=1[v1];"
+          f"[bg][ch]overlay=x=0:y=0:shortest=1[v1];"
           f"[v1]ass=captions.ass,format=yuv420p[v];"
           f"[1:a]asplit=2[voice][side];"
           f"[3:a]volume=0.045[m0];[m0][side]sidechaincompress=threshold=0.025:ratio=12:attack=10:release=260[md];"
@@ -779,49 +1044,140 @@ def render(d, idea, durs, total, lang, font, have_bg, visual_mode="2d"):
           f"lowpass=f=9500,loudnorm=I=-16:TP=-1.5:LRA=7,alimiter=limit=0.88,aresample=48000[a]")
     ffmpeg_bin = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [ffmpeg_bin, "-y", *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-           "-t", f"{total:.2f}", "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
-           "-crf", "21", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+           "-t", f"{total:.2f}", "-r", str(FPS), *video_encoder(),
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
            "-movflags", "+faststart", "video.mp4"]
-    log = open(d / "ffmpeg.log", "w")
-    proc = subprocess.Popen(cmd, cwd=d, stdin=subprocess.PIPE, stdout=log, stderr=log)
+    # Human figures are tall and narrow, so they need a taller stage than the blobs
+    # did -- at the old size they filled under a third of the frame with dead space
+    # beneath them. Feet land just above the Shorts UI band.
+    human_stage = idea.get("visual_mode_used") == "human"
+    if human_stage:
+        strip_h, base_size = 1190, 880
+    else:
+        strip_h, base_size = 920, 620
+    strip_y = 1920 - 376 - strip_h
 
     n_frames = int(total * FPS) + 1
     last_start = starts[-1]
-    li = 0
     idle_cache = {}
-    try:
-        for i in range(n_frames):
-            t = i / FPS
-            while li + 1 < n and t >= starts[li + 1]:
-                li += 1
-            lvl = levels[i] if i < len(levels) else 0.0
-            punch = t >= last_start
-            speaker = speakers[li]
-            items = []
-            for idx, key in enumerate(slot_order):
-                gaze_x = (12.0 if idx == 0 else -12.0) if len(slot_order) > 1 else 0.0
-                if key == speaker:
-                    sprite = sprite_cache.get((key, emotions[li], lvl > 0.12))
+    # Running total, not t * rate: multiplying would make the body jump to another
+    # part of its loop every time the voice level changed.
+    phases, acc = [], 0.0
+    for i in range(n_frames):
+        phases.append(acc)
+        acc += (1.0 + 0.45 * (levels[i] if i < len(levels) else 0.0)) / FPS
+
+    def frame_at(i):
+        t = i / FPS
+        li = max(k for k in range(n) if k == 0 or t >= starts[k])
+        lvl = levels[i] if i < len(levels) else 0.0
+        punch = t >= last_start
+        speaker = speakers[li]
+        emotion = emotions[li]
+        strength = intensities[li]
+        dt_line = t - starts[li]
+        punch_dt = (t - last_start) if punch else -1
+        items = []
+        for idx, key in enumerate(slot_order):
+            gaze_x = (12.0 if idx == 0 else -12.0) if len(slot_order) > 1 else 0.0
+            if key == speaker:
+                human = human_cache.get((key, emotion))
+                if human is not None:
+                    seq, meta = human
+                    # Body cycles through its 3D loop, a little faster while the voice is loud.
+                    fi = int(phases[min(i, len(phases) - 1)] / HUMAN_LOOP_SECONDS * len(seq)) % len(seq)
+                    body = seq[fi]
+                    image = faces.paste_face(
+                        body, meta, emotion, strength, lvl, t,
+                        gaze=(gaze_x / 12.0, 0.0), key=(key, emotion, fi), frame=fi)
+                else:
+                    sprite = sprite_cache.get((key, emotion, lvl > 0.12))
                     image = sprite if sprite is not None else draw_char(
-                        t, lvl, style, EMOTIONS[emotions[li]], punch, key, gaze_x=gaze_x)
-                    items.append(dict(img=image, speaker=key, speaking=True, motion=lvl))
-                    continue
-                punch_react = "panic" if genre == "horror" else "happy"
-                reaction = punch_react if punch else REACTION.get(emotions[li], "neutral")
-                sprite = sprite_cache.get((key, reaction, False))
+                        t, lvl, style, EMOTIONS[emotion], punch, key, gaze_x=gaze_x,
+                        intensity=strength)
+                items.append(dict(img=image, speaker=key, speaking=True, motion=lvl,
+                                  lean=EMOTIONS[emotion]["lean"] * strength))
+                continue
+            punch_react = "panic" if genre == "horror" else "happy"
+            reaction = punch_react if punch else REACTION.get(emotion, "neutral")
+            human = human_cache.get((key, reaction))
+            if human is not None:
+                seq, meta = human
+                # Offset phase so the two characters never bob in lockstep.
+                fi = int((t + 0.6) / HUMAN_LOOP_SECONDS * len(seq)) % len(seq)
+                body = seq[fi]
+                cache_key = (key, reaction, fi, i // 3)
+                sprite = idle_cache.get(cache_key)
                 if sprite is None:
-                    cache_key = (key, reaction, punch, idx)
-                    if i % 3 == 0 or cache_key not in idle_cache:
-                        idle_cache[cache_key] = draw_char(
-                            t + 0.15, 0.0, style, EMOTIONS[reaction], punch, key, gaze_x=gaze_x)
-                    sprite = idle_cache[cache_key]
-                items.append(dict(img=sprite, speaker=key, speaking=False, motion=0.12))
-            frame = compose_scene(items, t, t - starts[li], stickers[li],
-                                  (t - last_start) if punch else -1)
-            proc.stdin.write(frame.tobytes())
+                    if len(idle_cache) > 24:
+                        idle_cache.clear()
+                    sprite = faces.paste_face(
+                        body, meta, reaction, strength * 0.8, 0.0, t,
+                        gaze=(gaze_x / 12.0, 0.0), key=(key, reaction, fi), frame=fi)
+                    idle_cache[cache_key] = sprite
+                items.append(dict(img=sprite, speaker=key, speaking=False, motion=0.10,
+                                  lean=EMOTIONS[reaction]["lean"] * strength * 0.6))
+                continue
+            sprite = sprite_cache.get((key, reaction, False))
+            if sprite is None:
+                # Listener art is redrawn every 3rd frame only: it has no lip sync to
+                # track, so this cuts roughly a third off the render with no visible loss.
+                cache_key = (key, reaction, punch, idx, li, i // 3)
+                if cache_key not in idle_cache:
+                    if len(idle_cache) > 24:
+                        idle_cache.clear()
+                    idle_cache[cache_key] = draw_char(
+                        t + 0.15, 0.0, style, EMOTIONS[reaction], punch, key,
+                        gaze_x=gaze_x, intensity=strength * 0.8)
+                sprite = idle_cache[cache_key]
+            items.append(dict(img=sprite, speaker=key, speaking=False, motion=0.12,
+                              lean=EMOTIONS[reaction]["lean"] * strength * 0.6))
+
+        # --- camera: a slow push-in across the twist line, plus a snap-in on
+        # high-intensity reaction beats. This is what makes the ending feel "bigger".
+        cam = 1.0
+        if punch:
+            cam += 0.11 * vfx.ease_out(min(1.0, punch_dt / 0.9))
+        if emotion in ("shocked", "panic", "scared", "excited") and 0 <= dt_line < 0.5:
+            cam += 0.07 * strength * (1 - dt_line / 0.5)
+
+        strip = compose_scene(items, t, dt_line, stickers[li], punch_dt, cam=cam,
+                              strip_h=strip_h, base=base_size, counter=human_stage)
+
+        # --- full frame: cast strip + emotion VFX + ambience
+        frame = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+        vfx.apply_ambient(frame, genre, t)
+        shake_x, shake_y = vfx.shake_offset(punch_dt if punch else -1, strength)
+        if human_stage:
+            _counter(ImageDraw.Draw(frame), strip_y + strip_h - COUNTER + shake_y, 1920)
+        _blit(frame, strip, shake_x, strip_y + shake_y)
+        vfx.apply_line_fx(frame, emotion, dt_line, strength, genre=genre)
+        if punch:
+            vfx.apply_punch_fx(frame, genre, punch_dt, strength)
+        return frame.tobytes()
+
+    # The pool must exist before ffmpeg starts: a forked worker would otherwise inherit
+    # ffmpeg's input pipe and ffmpeg would never see the end of the stream.
+    if genre == "horror":
+        vfx._fog_bank((1080, 1920), 1.0)  # build once, shared by every worker
+    pool = _frame_pool(frame_at)
+    log = open(d / "ffmpeg.log", "w")
+    proc = subprocess.Popen(cmd, cwd=d, stdin=subprocess.PIPE, stdout=log, stderr=log)
+    try:
+        frames = pool.imap(_call_frame, range(n_frames), chunksize=6) if pool \
+            else map(frame_at, range(n_frames))
+        for data in frames:
+            proc.stdin.write(data)
         proc.stdin.close()
     except BrokenPipeError:
         pass
+    except BaseException:
+        proc.kill()
+        raise
+    finally:
+        if pool:
+            pool.terminate()
+            pool.join()
     proc.wait()
     log.close()
     if proc.returncode != 0:
